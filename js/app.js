@@ -66,11 +66,16 @@
     pages: [],              // [{ id, blob, rawBlob, corners, rotation, mode, order, thumbUrl, width, height }]
     pendingShareFiles: null,
     tracker: new window.DocScanEngine.CornerTracker({
-      alpha: 0.35,
       stableThresholdRatio: 0.015,
-      stableFramesRequired: 10,
-      missLimit: 5,
+      stableFramesRequired: 7,
+      missLimit: 6,
+      switchConfirmFrames: 3,
     }),
+    targetCorners: null,
+    displayCorners: null,
+    trackerState: 'searching', // searching | tracking | locked
+    isLocked: false,
+    stableRatio: 0,
     // 편집 모달 상태 (신규 촬영 확인 또는 기존 페이지 재수정 겸용)
     editPageId: null,       // null이면 신규 촬영, 숫자면 기존 페이지 id
     editHasRaw: true,       // 원본 프레임 유무 (false면 모서리 드래그 잠금 + 안내 표시)
@@ -403,7 +408,7 @@
     return { scale, offX, offY, drawW, drawH };
   }
 
-  function drawOverlay(corners, isStable, stableRatio) {
+  function drawOverlay(corners, isLocked, stableRatio) {
     const rect = overlay.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.round(rect.width * dpr);
@@ -436,22 +441,25 @@
       y: box.offY + p.y * box.scale,
     }));
 
+    const strokeColor = isLocked ? '#22c55e' : '#38bdf8';
+    const fillColor = isLocked ? 'rgba(34, 197, 94, 0.20)' : 'rgba(56, 189, 248, 0.12)';
+
     overlayCtx.beginPath();
     overlayCtx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < 4; i += 1) overlayCtx.lineTo(pts[i].x, pts[i].y);
     overlayCtx.closePath();
 
-    overlayCtx.fillStyle = isStable ? 'rgba(34, 197, 94, 0.24)' : 'rgba(34, 197, 94, 0.12)';
+    overlayCtx.fillStyle = fillColor;
     overlayCtx.fill();
 
-    overlayCtx.lineWidth = isStable ? 3.5 : 2.5;
-    overlayCtx.strokeStyle = isStable ? '#22c55e' : '#86efac';
+    overlayCtx.lineWidth = isLocked ? 3.5 : 2.5;
+    overlayCtx.strokeStyle = strokeColor;
     overlayCtx.stroke();
 
     for (const p of pts) {
       overlayCtx.beginPath();
-      overlayCtx.arc(p.x, p.y, 6, 0, Math.PI * 2);
-      overlayCtx.fillStyle = '#22c55e';
+      overlayCtx.arc(p.x, p.y, isLocked ? 6.5 : 5.5, 0, Math.PI * 2);
+      overlayCtx.fillStyle = strokeColor;
       overlayCtx.fill();
       overlayCtx.lineWidth = 2;
       overlayCtx.strokeStyle = '#fff';
@@ -464,14 +472,66 @@
       overlayCtx.beginPath();
       overlayCtx.arc(cx, cy, 22, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, stableRatio));
       overlayCtx.lineWidth = 4;
-      overlayCtx.strokeStyle = '#22c55e';
+      overlayCtx.strokeStyle = strokeColor;
       overlayCtx.stroke();
     }
+  }
+
+  let renderRafId = null;
+  let lastRenderTs = 0;
+
+  function stopOverlayRenderLoop() {
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
+    }
+    lastRenderTs = 0;
+  }
+
+  function startOverlayRenderLoop() {
+    if (renderRafId !== null) return;
+    const step = (ts) => {
+      renderRafId = requestAnimationFrame(step);
+      if (!state.cameraReady || editorModal.classList.contains('show')) return;
+
+      const dt = lastRenderTs ? Math.min(0.05, Math.max(0.004, (ts - lastRenderTs) / 1000)) : 0.016;
+      lastRenderTs = ts;
+
+      if (!state.targetCorners) {
+        state.displayCorners = null;
+      } else if (!state.displayCorners) {
+        state.displayCorners = state.targetCorners.map((p) => ({ x: p.x, y: p.y }));
+      } else {
+        const speed = state.isLocked ? 14 : 20;
+        const factor = 1 - Math.exp(-dt * speed);
+        for (let i = 0; i < 4; i += 1) {
+          const dx = state.targetCorners[i].x - state.displayCorners[i].x;
+          const dy = state.targetCorners[i].y - state.displayCorners[i].y;
+          if (Math.hypot(dx, dy) < 0.8) {
+            state.displayCorners[i].x = state.targetCorners[i].x;
+            state.displayCorners[i].y = state.targetCorners[i].y;
+          } else {
+            state.displayCorners[i].x += dx * factor;
+            state.displayCorners[i].y += dy * factor;
+          }
+        }
+      }
+
+      drawOverlay(state.displayCorners, state.isLocked, state.stableRatio);
+    };
+    renderRafId = requestAnimationFrame(step);
+  }
+
+  function setHintState(mode, text) {
+    hintBanner.textContent = text;
+    hintBanner.classList.toggle('tracking', mode === 'tracking');
+    hintBanner.classList.toggle('locked', mode === 'locked');
   }
 
   let detectTimer = null;
   function startDetectionLoop() {
     if (detectTimer) clearInterval(detectTimer);
+    startOverlayRenderLoop();
     detectTimer = setInterval(() => {
       if (!state.cameraReady || !state.cvReady || editorModal.classList.contains('show')) return;
       if (video.readyState < 2 || !video.videoWidth) return;
@@ -489,32 +549,54 @@
       let srcMat = null;
       try {
         srcMat = cv.imread(workCanvas);
+        const prevSmall = state.tracker.current
+          ? state.tracker.current.map((p) => ({ x: p.x * scale, y: p.y * scale }))
+          : null;
         const res = window.DocScanEngine.detectCornersFromMat(cv, srcMat, {
           detectMaxDim: maxDim,
           jscanifyClass: window.jscanify,
+          prevCorners: prevSmall,
         });
         const fullCorners = res.corners
           ? res.corners.map((p) => ({ x: p.x / scale, y: p.y / scale }))
           : null;
         const tracked = state.tracker.update(fullCorners, video.videoWidth, video.videoHeight);
-        const stableRatio = tracked.stableCount / state.tracker.stableFramesRequired;
+        const stableRatio = tracked.stableRatio ?? tracked.stableCount / state.tracker.stableFramesRequired;
+        const isLocked = Boolean(tracked.isLocked ?? tracked.isStable);
 
-        drawOverlay(tracked.corners, tracked.isStable, stableRatio);
+        state.targetCorners = tracked.corners
+          ? tracked.corners.map((p) => ({ x: p.x, y: p.y }))
+          : null;
+        state.isLocked = isLocked;
+        state.stableRatio = stableRatio;
+        state.trackerState = tracked.state || (tracked.corners ? (isLocked ? 'locked' : 'tracking') : 'searching');
 
         if (tracked.corners) {
           shutterBtn.classList.add('ready');
-          const sharpScore = window.DocScanEngine.computeSharpnessScore(cv, srcMat, res.corners);
+          const sharpCorners = res.corners || tracked.corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+          const sharpScore = window.DocScanEngine.computeSharpnessScore(cv, srcMat, sharpCorners);
           state.lastSharpness = sharpScore;
           const isSharpEnough = sharpScore >= 18;
-          hintBanner.textContent = state.autoCapture
-            ? tracked.isStable
-              ? isSharpEnough
-                ? '초점 확인 · 자동 무음 촬영!'
-                : '초점 맞추는 중... 잠시 고정해 주세요'
-              : '문서 인식됨 · 잠시 멈추면 자동 촬영'
-            : '문서 인식됨 · 버튼을 눌러 무음 촬영';
 
-          if (state.autoCapture && tracked.isStable && isSharpEnough && !state.capturing) {
+          if (isLocked) {
+            setHintState(
+              'locked',
+              state.autoCapture
+                ? isSharpEnough
+                  ? '잠금됨 · 자동 무음 촬영!'
+                  : '잠금됨 · 초점 맞추는 중...'
+                : '잠금됨 · 버튼을 눌러 무음 촬영'
+            );
+          } else {
+            setHintState(
+              'tracking',
+              state.autoCapture
+                ? '테두리 맞추는 중 · 잠시 고정하면 잠금'
+                : '문서 인식됨 · 버튼을 눌러 무음 촬영'
+            );
+          }
+
+          if (state.autoCapture && isLocked && isSharpEnough && !state.capturing) {
             const now = Date.now();
             if (now - state.lastAutoCaptureAt > 2400) {
               state.lastAutoCaptureAt = now;
@@ -523,9 +605,12 @@
           }
         } else {
           shutterBtn.classList.remove('ready');
-          hintBanner.textContent = state.splitBook
-            ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요'
-            : '문서 네 모서리가 보이게 비춰 주세요';
+          setHintState(
+            'searching',
+            state.splitBook
+              ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요'
+              : '문서 네 모서리가 보이게 비춰 주세요'
+          );
         }
       } catch (_) {
       } finally {
@@ -1061,6 +1146,11 @@
       clearInterval(detectTimer);
       detectTimer = null;
     }
+    stopOverlayRenderLoop();
+    state.targetCorners = null;
+    state.displayCorners = null;
+    state.isLocked = false;
+    state.trackerState = 'searching';
     if (activeStream) {
       activeStream.getTracks().forEach((t) => {
         try { t.stop(); } catch (_) {}
@@ -1157,12 +1247,15 @@
     function markReady() {
       if (state.cvReady) return;
       state.cvReady = true;
-      cvStatus.textContent = '준비됨';
+      cvStatus.textContent = '준비됨 · v4';
       cvStatus.classList.add('ok');
       if (state.cameraReady) {
-        hintBanner.textContent = state.autoCapture
-          ? '문서를 비추면 자동으로 무음 촬영합니다'
-          : '문서 네 모서리가 보이게 비춰 주세요';
+        setHintState(
+          'searching',
+          state.autoCapture
+            ? '문서를 비추면 잠금 후 자동으로 무음 촬영합니다'
+            : '문서 네 모서리가 보이게 비춰 주세요'
+        );
       }
     }
 
@@ -1236,6 +1329,10 @@
     autoBtn.classList.toggle('active', state.autoCapture);
     autoBtn.textContent = state.autoCapture ? '자동 ON' : '자동 OFF';
     state.tracker.reset();
+    state.targetCorners = null;
+    state.displayCorners = null;
+    state.isLocked = false;
+    state.trackerState = 'searching';
     showToast(state.autoCapture ? '자동 촬영 켜짐' : '수동 버튼 촬영');
   });
 
@@ -1358,6 +1455,9 @@
       highQuality: state.highQuality,
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
+      trackerState: state.trackerState,
+      isLocked: state.isLocked,
+      stableCount: state.tracker.stableCount,
       editorOpen: editorModal.classList.contains('show'),
       editPageId: state.editPageId,
       editHasRaw: state.editHasRaw,

@@ -42,14 +42,75 @@
     return Math.abs(sum) / 2;
   }
 
+  function polyArea(pts) {
+    if (!pts || pts.length < 3) return 0;
+    let sum = 0;
+    for (let i = 0; i < pts.length; i += 1) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      sum += a.x * b.y - b.x * a.y;
+    }
+    return Math.abs(sum) / 2;
+  }
+
   /**
-   * 4개 모서리 내각이 문서로 타당한 범위(35~145도)인지 검사한다.
+   * 두 볼록 사각형([TL, TR, BR, BL], 화면 좌표계 시계방향)의 교집합/합집합 비율(IoU)을 계산한다.
+   */
+  function quadIoU(q1, q2) {
+    if (!q1 || !q2 || q1.length !== 4 || q2.length !== 4) return 0;
+    const a1 = quadArea(q1);
+    const a2 = quadArea(q2);
+    if (a1 <= 1 || a2 <= 1) return 0;
+
+    let output = q1.map((p) => ({ x: p.x, y: p.y }));
+    for (let e = 0; e < 4; e += 1) {
+      const cp1 = q2[e];
+      const cp2 = q2[(e + 1) % 4];
+      const ex = cp2.x - cp1.x;
+      const ey = cp2.y - cp1.y;
+      const input = output;
+      output = [];
+      if (input.length === 0) break;
+
+      const inside = (p) => ex * (p.y - cp1.y) - ey * (p.x - cp1.x) >= 0;
+      const intersect = (s, end) => {
+        const dx = end.x - s.x;
+        const dy = end.y - s.y;
+        const denom = ex * dy - ey * dx;
+        if (Math.abs(denom) < 1e-9) return { x: s.x, y: s.y };
+        const t = (ex * (cp1.y - s.y) - ey * (cp1.x - s.x)) / denom;
+        return { x: s.x + t * dx, y: s.y + t * dy };
+      };
+
+      let s = input[input.length - 1];
+      let sIn = inside(s);
+      for (let i = 0; i < input.length; i += 1) {
+        const end = input[i];
+        const eIn = inside(end);
+        if (eIn) {
+          if (!sIn) output.push(intersect(s, end));
+          output.push(end);
+        } else if (sIn) {
+          output.push(intersect(s, end));
+        }
+        s = end;
+        sIn = eIn;
+      }
+    }
+
+    const inter = polyArea(output);
+    const union = a1 + a2 - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  /**
+   * 4개 모서리 내각과 기본 기하 조건이 문서로 타당한지 검사한다.
    */
   function isValidQuad(q, imgW, imgH) {
     if (!q || q.length !== 4) return false;
     const area = quadArea(q);
     const frameArea = imgW * imgH;
-    if (area < frameArea * 0.08 || area > frameArea * 0.98) return false;
+    if (area < frameArea * 0.08 || area > frameArea * 0.96) return false;
 
     for (let i = 0; i < 4; i += 1) {
       const prev = q[(i + 3) % 4];
@@ -64,16 +125,208 @@
       if (len1 < 20 || len2 < 20) return false;
       const cos = (v1x * v2x + v1y * v2y) / (len1 * len2);
       const angle = (Math.acos(Math.max(-1, Math.min(1, cos))) * 180) / Math.PI;
-      if (angle < 35 || angle > 145) return false;
+      if (angle < 40 || angle > 140) return false;
     }
+
+    const wTop = dist(q[0], q[1]);
+    const wBot = dist(q[3], q[2]);
+    const hLeft = dist(q[0], q[3]);
+    const hRight = dist(q[1], q[2]);
+    const topBotRatio = Math.min(wTop, wBot) / Math.max(wTop, wBot);
+    const leftRightRatio = Math.min(hLeft, hRight) / Math.max(hLeft, hRight);
+    if (topBotRatio < 0.45 || leftRightRatio < 0.45) return false;
+
+    const avgW = (wTop + wBot) * 0.5;
+    const avgH = (hLeft + hRight) * 0.5;
+    const aspect = Math.max(avgW, avgH) / Math.max(1, Math.min(avgW, avgH));
+    if (aspect > 2.8) return false;
+
     return true;
   }
 
-  function extractBestQuadFromBinary(cv, binaryMat, imgW, imgH) {
+  /**
+   * 2D 점 집합(가중치 포함)에 직교 최소제곱 직선(nx*x + ny*y + c = 0, |n|=1)을 적합한다.
+   */
+  function fitWeightedLine(weightedPts) {
+    let wSum = 0;
+    let mx = 0;
+    let my = 0;
+    for (const p of weightedPts) {
+      wSum += p.w;
+      mx += p.x * p.w;
+      my += p.y * p.w;
+    }
+    if (wSum <= 0) return null;
+    mx /= wSum;
+    my /= wSum;
+
+    let cxx = 0;
+    let cyy = 0;
+    let cxy = 0;
+    for (const p of weightedPts) {
+      const dx = p.x - mx;
+      const dy = p.y - my;
+      cxx += dx * dx * p.w;
+      cyy += dy * dy * p.w;
+      cxy += dx * dy * p.w;
+    }
+    // 주방향(직선 방향) 각도 theta -> 법선은 (-sin, cos)
+    const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const nx = -Math.sin(theta);
+    const ny = Math.cos(theta);
+    const c = -(nx * mx + ny * my);
+    return { nx, ny, c };
+  }
+
+  function intersectLines(l1, l2) {
+    const det = l1.nx * l2.ny - l1.ny * l2.nx;
+    if (Math.abs(det) < 0.18) return null;
+    const x = (l1.ny * l2.c - l2.ny * l1.c) / det;
+    const y = (l2.nx * l1.c - l1.nx * l2.c) / det;
+    return { x, y };
+  }
+
+  /**
+   * 윤곽선에 빛 반사 꼬리나 겹친 용지 단차가 붙어 approxPolyDP가 깨질 때,
+   * 실제 윤곽선 픽셀들을 4개 면으로 분류하고 2단계 이상치 제거 직선 적합(IRLS)으로
+   * 원래 종이의 정확한 4변과 4꼭짓점을 복원한다.
+   */
+  function fitQuadFromContourLines(cv, contour, imgW, imgH) {
+    const peri = cv.arcLength(contour, true);
+    if (peri < 80) return null;
+
+    // 1) CHAIN_APPROX_SIMPLE 윤곽선 세그먼트를 균일 간격(약 2px)으로 리샘플링
+    //    (직선 변이 2점으로 압축되어 작은 돌출부/노치에 가중치가 밀리는 현상 방지)
+    const rawCount = contour.rows;
+    if (rawCount < 4) return null;
+    const cPts = [];
+    const stepPx = Math.max(2, peri / 360);
+    for (let i = 0; i < rawCount; i += 1) {
+      const x1 = contour.data32S[i * 2];
+      const y1 = contour.data32S[i * 2 + 1];
+      const ni = (i + 1) % rawCount;
+      const x2 = contour.data32S[ni * 2];
+      const y2 = contour.data32S[ni * 2 + 1];
+      const segLen = Math.hypot(x2 - x1, y2 - y1);
+      const steps = Math.max(1, Math.round(segLen / stepPx));
+      for (let s = 0; s < steps; s += 1) {
+        const t = s / steps;
+        cPts.push({ x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t });
+      }
+    }
+    if (cPts.length < 24) return null;
+
+    let cx = 0;
+    let cy = 0;
+    for (const p of cPts) {
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= cPts.length;
+    cy /= cPts.length;
+
+    // 2) 주축(u, v) 계산
+    let cxx = 0;
+    let cyy = 0;
+    let cxy = 0;
+    for (const p of cPts) {
+      const dx = p.x - cx;
+      const dy = p.y - cy;
+      cxx += dx * dx;
+      cyy += dy * dy;
+      cxy += dx * dy;
+    }
+    const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const axisUx = Math.cos(theta);
+    const axisUy = Math.sin(theta);
+    const axisVx = -axisUy;
+    const axisVy = axisUx;
+
+    // 3) 각 윤곽선 점의 국소 접선 방향과 중심 대비 위치로 4개 면 버킷(+v, -v, +u, -u) 분류
+    const buckets = [[], [], [], []];
+    const n = cPts.length;
+    const span = Math.max(2, Math.min(5, Math.floor(n / 40)));
+    for (let i = 0; i < n; i += 1) {
+      const prev = cPts[(i - span + n) % n];
+      const next = cPts[(i + span) % n];
+      const tx = next.x - prev.x;
+      const ty = next.y - prev.y;
+      const tLen = Math.hypot(tx, ty);
+      if (tLen < 2) continue;
+      const dux = tx / tLen;
+      const duy = ty / tLen;
+      const dotU = Math.abs(dux * axisUx + duy * axisUy);
+      const dotV = Math.abs(dux * axisVx + duy * axisVy);
+      const p = cPts[i];
+      const relX = p.x - cx;
+      const relY = p.y - cy;
+      if (dotU >= 0.82 && dotU >= dotV) {
+        const projV = relX * axisVx + relY * axisVy;
+        buckets[projV >= 0 ? 0 : 1].push({ x: p.x, y: p.y, proj: projV });
+      } else if (dotV >= 0.82) {
+        const projU = relX * axisUx + relY * axisUy;
+        buckets[projU >= 0 ? 2 : 3].push({ x: p.x, y: p.y, proj: projU });
+      }
+    }
+    if (buckets.some((b) => b.length < 6)) return null;
+
+    // 4) 각 버킷에서 중앙값(median) 투영 거리 근처의 인라이어만 골라 2단계 직선 적합 (빛반사 꼬리/노치 완전 제거)
+    const lines = [];
+    for (let bIdx = 0; bIdx < 4; bIdx += 1) {
+      const bucket = buckets[bIdx];
+      const projs = bucket.map((p) => p.proj).sort((a, b) => a - b);
+      // 바깥쪽 돌출부(꼬리)를 피하기 위해 상위 55~75% 대신 중앙값(50%) 사용
+      const medProj = projs[Math.floor(projs.length * 0.5)];
+      const band1 = bucket
+        .filter((p) => Math.abs(p.proj - medProj) <= 10)
+        .map((p) => ({ x: p.x, y: p.y, w: 1 }));
+      if (band1.length < 5) return null;
+
+      let line = fitWeightedLine(band1);
+      if (!line) return null;
+
+      // 2차 정밀 적합: 직선으로부터 2.5px 이내 픽셀만 유지
+      const band2 = bucket
+        .filter((p) => Math.abs(line.nx * p.x + line.ny * p.y + line.c) <= 2.5)
+        .map((p) => ({ x: p.x, y: p.y, w: 1 }));
+      if (band2.length >= 5) {
+        line = fitWeightedLine(band2) || line;
+      }
+      lines.push(line);
+    }
+
+    // 4개 교점: (+v ∩ -u), (+v ∩ +u), (-v ∩ +u), (-v ∩ -u)
+    const rawPts = [
+      intersectLines(lines[0], lines[3]),
+      intersectLines(lines[0], lines[2]),
+      intersectLines(lines[1], lines[2]),
+      intersectLines(lines[1], lines[3]),
+    ];
+    if (rawPts.some((p) => !p)) return null;
+
+    const marginX = imgW * 0.04;
+    const marginY = imgH * 0.04;
+    for (const p of rawPts) {
+      if (p.x < -marginX || p.x > imgW - 1 + marginX || p.y < -marginY || p.y > imgH - 1 + marginY) {
+        return null;
+      }
+    }
+    const clamped = rawPts.map((p) => ({
+      x: Math.max(0, Math.min(imgW - 1, p.x)),
+      y: Math.max(0, Math.min(imgH - 1, p.y)),
+    }));
+    const ordered = orderCorners(clamped);
+    if (!isValidQuad(ordered, imgW, imgH)) return null;
+    return ordered;
+  }
+
+  /**
+   * 이진 마스크에서 유효한 문서 사각형 후보 목록을 추출한다 (approxPolyDP + 4직선 교점 복원).
+   */
+  function extractQuadCandidatesFromBinary(cv, binaryMat, imgW, imgH, methodTag, outList) {
     const contours = new cv.MatVector();
     const hierarchy = new cv.Mat();
-    let bestQuad = null;
-    let bestArea = 0;
+    const frameArea = imgW * imgH;
 
     try {
       cv.findContours(binaryMat, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
@@ -82,63 +335,299 @@
         const c = contours.get(i);
         const area = cv.contourArea(c);
         c.delete();
-        if (area >= imgW * imgH * 0.08) {
+        if (area >= frameArea * 0.08 && area <= frameArea * 0.96) {
           items.push({ idx: i, area });
         }
       }
       items.sort((a, b) => b.area - a.area);
 
-      const maxCheck = Math.min(items.length, 6);
+      const maxCheck = Math.min(items.length, 4);
       for (let k = 0; k < maxCheck; k += 1) {
         const contour = contours.get(items[k].idx);
         const peri = cv.arcLength(contour, true);
-        let foundForContour = false;
+        let foundApprox = false;
 
-        for (const epsFactor of [0.02, 0.03, 0.04, 0.015]) {
-          const approx = new cv.Mat();
-          try {
-            cv.approxPolyDP(contour, approx, epsFactor * peri, true);
-            if (approx.rows === 4 && cv.isContourConvex(approx)) {
-              const pts = [];
-              for (let r = 0; r < 4; r += 1) {
-                pts.push({
-                  x: approx.data32S[r * 2],
-                  y: approx.data32S[r * 2 + 1],
-                });
-              }
-              const ordered = orderCorners(pts);
-              if (isValidQuad(ordered, imgW, imgH)) {
-                const area = quadArea(ordered);
-                if (area > bestArea) {
-                  bestArea = area;
-                  bestQuad = ordered;
+        try {
+          for (const epsFactor of [0.02, 0.03, 0.04, 0.015]) {
+            const approx = new cv.Mat();
+            try {
+              cv.approxPolyDP(contour, approx, epsFactor * peri, true);
+              if (approx.rows === 4 && cv.isContourConvex(approx)) {
+                const pts = [];
+                for (let r = 0; r < 4; r += 1) {
+                  pts.push({
+                    x: approx.data32S[r * 2],
+                    y: approx.data32S[r * 2 + 1],
+                  });
                 }
-                foundForContour = true;
+                const ordered = orderCorners(pts);
+                if (isValidQuad(ordered, imgW, imgH)) {
+                  outList.push({ corners: ordered, method: methodTag });
+                  foundApprox = true;
+                  break;
+                }
               }
+            } finally {
+              approx.delete();
             }
-          } finally {
-            approx.delete();
           }
-          if (foundForContour) break;
+
+          // 빛 반사 꼬리·겹친 용지 단차에 강한 4직선 교점 후보도 함께 생성
+          const lineQuad = fitQuadFromContourLines(cv, contour, imgW, imgH);
+          if (lineQuad) {
+            outList.push({ corners: lineQuad, method: foundApprox ? `${methodTag}-line` : `${methodTag}-fit` });
+          }
+        } finally {
+          contour.delete();
         }
-        contour.delete();
-        if (bestQuad) break;
       }
     } finally {
       contours.delete();
       hierarchy.delete();
     }
-    return bestQuad;
+  }
+
+  /**
+   * 후보 사각형의 품질 점수 계산:
+   * - 화면 가장자리 접촉(책상 전체·잘린 모니터) 감점/거부
+   * - 4변 수직 방향 경계 대비(실제 테두리 존재 여부)
+   * - 내부 종이 특성(밝기·낮은 채도) vs 외부 배경 분리도
+   * - 형태 타당성(내각·대변 비율·적정 면적)
+   * - 직전 프레임 추적 사각형과의 연속성(IoU 보너스)
+   */
+  function scoreCandidateQuad(quad, ctx) {
+    const { w, h, grayData, whiteData, rgbData, channels, prevCorners } = ctx;
+    const areaRatio = quadArea(quad) / (w * h);
+    if (areaRatio < 0.085 || areaRatio > 0.91) return -1;
+
+    // 1) 화면 가장자리 접촉 검사 (네 모서리가 모두 보이는 문서 우선, 책상·잘린 화면 거부)
+    const edgeMargin = Math.max(3, Math.round(Math.min(w, h) * 0.014));
+    const onLeft = (p) => p.x <= edgeMargin;
+    const onRight = (p) => p.x >= w - 1 - edgeMargin;
+    const onTop = (p) => p.y <= edgeMargin;
+    const onBot = (p) => p.y >= h - 1 - edgeMargin;
+
+    let clippedCorners = 0;
+    for (const p of quad) {
+      if (onLeft(p) || onRight(p) || onTop(p) || onBot(p)) clippedCorners += 1;
+    }
+    let clippedEdges = 0;
+    for (let i = 0; i < 4; i += 1) {
+      const a = quad[i];
+      const b = quad[(i + 1) % 4];
+      if (
+        (onLeft(a) && onLeft(b)) ||
+        (onRight(a) && onRight(b)) ||
+        (onTop(a) && onTop(b)) ||
+        (onBot(a) && onBot(b))
+      ) {
+        clippedEdges += 1;
+      }
+    }
+    if (clippedCorners >= 3 || clippedEdges >= 2) return -1;
+
+    // 2) 내각·대변 비율 점수
+    let maxAngleDev = 0;
+    for (let i = 0; i < 4; i += 1) {
+      const prev = quad[(i + 3) % 4];
+      const curr = quad[i];
+      const next = quad[(i + 1) % 4];
+      const v1x = prev.x - curr.x;
+      const v1y = prev.y - curr.y;
+      const v2x = next.x - curr.x;
+      const v2y = next.y - curr.y;
+      const len1 = Math.hypot(v1x, v1y);
+      const len2 = Math.hypot(v2x, v2y);
+      const cos = (v1x * v2x + v1y * v2y) / Math.max(1e-6, len1 * len2);
+      const angle = (Math.acos(Math.max(-1, Math.min(1, cos))) * 180) / Math.PI;
+      const dev = Math.abs(angle - 90);
+      if (dev > maxAngleDev) maxAngleDev = dev;
+    }
+    if (maxAngleDev > 48) return -1;
+
+    const wTop = dist(quad[0], quad[1]);
+    const wBot = dist(quad[3], quad[2]);
+    const hLeft = dist(quad[0], quad[3]);
+    const hRight = dist(quad[1], quad[2]);
+    const topBotRatio = Math.min(wTop, wBot) / Math.max(wTop, wBot);
+    const leftRightRatio = Math.min(hLeft, hRight) / Math.max(hLeft, hRight);
+
+    // 3) 4변 경계 대비 + 정밀 밀착도(±3px) + 외부 배경 샘플링
+    let supportedSides = 0;
+    let totalSupportRatio = 0;
+    let totalTightRatio = 0;
+    let outGraySum = 0;
+    let outWhiteSum = 0;
+    let outCount = 0;
+    const tightInOff = 3;
+    const tightOutOff = 4;
+    const wideInOff = 6;
+    const wideOutOff = 9;
+    const samplesPerSide = 12;
+
+    for (let s = 0; s < 4; s += 1) {
+      const a = quad[s];
+      const b = quad[(s + 1) % 4];
+      const ex = b.x - a.x;
+      const ey = b.y - a.y;
+      const len = Math.hypot(ex, ey);
+      if (len < 10) continue;
+      // 시계방향 [TL, TR, BR, BL]에서 내부 법선=(-ey, ex)/len, 외부 법선=(ey, -ex)/len
+      const inNx = -ey / len;
+      const inNy = ex / len;
+      const outNx = -inNx;
+      const outNy = -inNy;
+
+      let validPts = 0;
+      let edgeHits = 0;
+      let tightHits = 0;
+      for (let k = 0; k < samplesPerSide; k += 1) {
+        const t = 0.1 + (0.8 * k) / (samplesPerSide - 1);
+        const px = a.x + ex * t;
+        const py = a.y + ey * t;
+        const ix = Math.round(px + inNx * wideInOff);
+        const iy = Math.round(py + inNy * wideInOff);
+        const ox = Math.round(px + outNx * wideOutOff);
+        const oy = Math.round(py + outNy * wideOutOff);
+        if (ix < 0 || ix >= w || iy < 0 || iy >= h || ox < 0 || ox >= w || oy < 0 || oy >= h) {
+          continue;
+        }
+        validPts += 1;
+        const iIdx = iy * w + ix;
+        const oIdx = oy * w + ox;
+        const gIn = grayData[iIdx];
+        const gOut = grayData[oIdx];
+        const wIn = whiteData ? whiteData[iIdx] : gIn;
+        const wOut = whiteData ? whiteData[oIdx] : gOut;
+        outGraySum += gOut;
+        outWhiteSum += wOut;
+        outCount += 1;
+        if (Math.abs(gIn - gOut) >= 15 || wIn - wOut >= 15) {
+          edgeHits += 1;
+        }
+
+        // 실제 테두리 바로 양옆(안쪽 3px vs 바깥쪽 4px)의 급격한 경계 확인
+        const tix = Math.max(0, Math.min(w - 1, Math.round(px + inNx * tightInOff)));
+        const tiy = Math.max(0, Math.min(h - 1, Math.round(py + inNy * tightInOff)));
+        const tox = Math.max(0, Math.min(w - 1, Math.round(px + outNx * tightOutOff)));
+        const toy = Math.max(0, Math.min(h - 1, Math.round(py + outNy * tightOutOff)));
+        const tiIdx = tiy * w + tix;
+        const toIdx = toy * w + tox;
+        const tgIn = grayData[tiIdx];
+        const tgOut = grayData[toIdx];
+        const twIn = whiteData ? whiteData[tiIdx] : tgIn;
+        const twOut = whiteData ? whiteData[toIdx] : tgOut;
+        if (Math.abs(tgIn - tgOut) >= 14 || twIn - twOut >= 14) {
+          tightHits += 1;
+        }
+      }
+      const ratio = validPts >= 4 ? edgeHits / validPts : 0;
+      const tRatio = validPts >= 4 ? tightHits / validPts : 0;
+      totalSupportRatio += ratio;
+      totalTightRatio += tRatio;
+      if (validPts >= 4 && ratio >= 0.45 && tRatio >= 0.35) supportedSides += 1;
+    }
+
+    if (supportedSides < 3 || outCount < 12) return -1;
+
+    // 4) 내부 5x5 그리드 샘플링 (종이 밝기·채도·배경 분리도)
+    const [tl, tr, br, bl] = quad;
+    let inGraySum = 0;
+    let inWhiteSum = 0;
+    let inChromaSum = 0;
+    let inCount = 0;
+    for (let gy = 0; gy < 5; gy += 1) {
+      const v = 0.15 + gy * 0.175;
+      for (let gx = 0; gx < 5; gx += 1) {
+        const u = 0.15 + gx * 0.175;
+        const topX = tl.x + (tr.x - tl.x) * u;
+        const topY = tl.y + (tr.y - tl.y) * u;
+        const botX = bl.x + (br.x - bl.x) * u;
+        const botY = bl.y + (br.y - bl.y) * u;
+        const sx = Math.max(0, Math.min(w - 1, Math.round(topX + (botX - topX) * v)));
+        const sy = Math.max(0, Math.min(h - 1, Math.round(topY + (botY - topY) * v)));
+        const idx = sy * w + sx;
+        inGraySum += grayData[idx];
+        inWhiteSum += whiteData ? whiteData[idx] : grayData[idx];
+        if (rgbData && channels >= 3) {
+          const p = idx * channels;
+          const r = rgbData[p];
+          const g = rgbData[p + 1];
+          const b = rgbData[p + 2];
+          const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          inChromaSum += mx - mn;
+        }
+        inCount += 1;
+      }
+    }
+
+    const inMeanGray = inGraySum / inCount;
+    const inMeanWhite = inWhiteSum / inCount;
+    const inMeanChroma = inChromaSum / inCount;
+    const outMeanGray = outGraySum / outCount;
+    const outMeanWhite = outWhiteSum / outCount;
+
+    const whiteGain = inMeanWhite - outMeanWhite;
+    const grayGain = inMeanGray - outMeanGray;
+
+    // 나무 책상 등 어둡고 채도가 높은 영역을 종이로 오인하는 경우 차단
+    if (channels >= 3 && inMeanGray < 145 && inMeanChroma > 30 && whiteGain < 20) return -1;
+    if (inMeanGray < 95 && Math.abs(grayGain) < 25) return -1;
+    // 외부보다 어두운 그림자/빈 영역 거부 (흰 책상 위 흰 종이는 contrast ~0 가능하므로 -12 여유)
+    if (whiteGain < -12 && grayGain < -12) return -1;
+
+    const edgeScore = totalSupportRatio / 4;
+    const tightEdgeScore = totalTightRatio / 4;
+    const contrastScore = Math.max(0, Math.min(1.15, Math.max(whiteGain, grayGain * 0.85) / 85));
+    const whitenessScore = Math.max(0, Math.min(1.0, (inMeanWhite - 55) / 135));
+    const angleQuality = Math.max(0, 1 - Math.max(0, maxAngleDev - 12) / 42);
+    const symQuality = 0.5 * (topBotRatio + leftRightRatio);
+    const shapeScore = 0.6 * angleQuality + 0.4 * symQuality;
+
+    let areaAdjust = 0.08;
+    if (areaRatio > 0.72) {
+      areaAdjust = 0.08 - (areaRatio - 0.72) * 2.2;
+    } else if (areaRatio < 0.16) {
+      areaAdjust = 0.08 - (0.16 - areaRatio) * 1.8;
+    }
+
+    let borderPenalty = 0;
+    if (clippedCorners === 1) borderPenalty -= 0.12;
+    else if (clippedCorners === 2) borderPenalty -= 0.28;
+    if (clippedEdges === 1) borderPenalty -= 0.22;
+
+    let priorBonus = 0;
+    if (prevCorners) {
+      const iou = quadIoU(quad, prevCorners);
+      if (iou > 0.70) {
+        priorBonus = 0.22 * ((iou - 0.70) / 0.30);
+      }
+    }
+
+    const totalScore =
+      edgeScore * 0.22 +
+      tightEdgeScore * 0.24 +
+      contrastScore * 0.24 +
+      whitenessScore * 0.14 +
+      shapeScore * 0.16 +
+      areaAdjust +
+      borderPenalty +
+      priorBonus;
+
+    return totalScore;
   }
 
   /**
    * OpenCV cv.Mat에서 문서 4꼭짓점을 탐지한다.
-   * 반환값: { corners: [TL, TR, BR, BL], method: 'otsu'|'canny'|'jscanify', elapsedMs } 또는 null
+   * 종이 색 사전 정보(밝기+저채도 whiteness) + 회색조 다중 임계 + Canny + 4직선 교점 후보를
+   * 종합 점수화해 책상·빛반사·잘린 화면 오탐을 억제하고, options.prevCorners가 있으면 추적 연속성을 반영한다.
+   * 반환값: { corners: [TL, TR, BR, BL], method, score, elapsedMs } 또는 { corners: null, ... }
    */
   function detectCornersFromMat(cv, srcMat, options) {
     const opts = options || {};
     const maxDim = opts.detectMaxDim || 480;
-    const jscanifyClass = opts.jscanifyClass || (typeof jscanify !== 'undefined' ? jscanify : null);
+    const minScore = opts.minScore ?? 0.62;
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     const origW = srcMat.cols;
@@ -147,15 +636,23 @@
     const smallW = Math.max(1, Math.round(origW * scale));
     const smallH = Math.max(1, Math.round(origH * scale));
 
+    const prevCornersSmall =
+      opts.prevCorners && opts.prevCorners.length === 4
+        ? opts.prevCorners.map((p) => ({ x: p.x * scale, y: p.y * scale }))
+        : null;
+
     const small = new cv.Mat();
     const gray = new cv.Mat();
     const closed = new cv.Mat();
     const blurred = new cv.Mat();
     const kernelClose = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
+    const kernelOpenMed = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13));
+    const kernelOpenSm = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9));
     const kernelDilate = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
 
-    let quad = null;
-    let method = null;
+    let whiteMat = null;
+    let whiteClosed = null;
+    let whiteBlurred = null;
 
     try {
       if (scale < 1) {
@@ -164,84 +661,154 @@
         srcMat.copyTo(small);
       }
 
-      if (small.channels() === 4) {
+      const channels = small.channels();
+      if (channels === 4) {
         cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
-      } else if (small.channels() === 3) {
+      } else if (channels === 3) {
         cv.cvtColor(small, gray, cv.COLOR_RGB2GRAY);
       } else {
         small.copyTo(gray);
       }
 
-      // 1) 내부 텍스트를 덮어 문서를 하나의 영역으로 만드는 모폴로지 닫힘
-      cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 2);
-      cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0);
+      const candidates = [];
 
-      // 2) 전략 A: Otsu 이진화 (어두운/나무 책상 위 밝은 종이에 매우 강함)
-      const otsu = new cv.Mat();
-      try {
-        cv.threshold(blurred, otsu, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-        quad = extractBestQuadFromBinary(cv, otsu, smallW, smallH);
-        if (quad) method = 'otsu';
-      } finally {
-        otsu.delete();
-      }
+      // 1) 종이 색 사전 정보(Whiteness = min(R,G,B) - 0.55 * chroma): 나무 책상·따뜻한 조명 반사 분리
+      if (channels >= 3) {
+        whiteMat = new cv.Mat(smallH, smallW, cv.CV_8UC1);
+        const sData = small.data;
+        const wData = whiteMat.data;
+        const totalPx = smallW * smallH;
+        for (let i = 0, p = 0; i < totalPx; i += 1, p += channels) {
+          const r = sData[p];
+          const g = sData[p + 1];
+          const b = sData[p + 2];
+          const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const v = mn - (mx - mn) * 0.55;
+          wData[i] = v > 0 ? (v > 255 ? 255 : v | 0) : 0;
+        }
 
-      // 3) 전략 B: Canny 엣지 + 팽창 (밝은 책상이나 유색 종이 대응)
-      if (!quad) {
-        const edges = new cv.Mat();
-        const dilated = new cv.Mat();
+        whiteClosed = new cv.Mat();
+        whiteBlurred = new cv.Mat();
+        cv.morphologyEx(whiteMat, whiteClosed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 2);
+        cv.GaussianBlur(whiteClosed, whiteBlurred, new cv.Size(5, 5), 0);
+
+        const wOtsu = new cv.Mat();
+        const wOpen = new cv.Mat();
         try {
-          cv.Canny(blurred, edges, 45, 140);
-          cv.dilate(edges, dilated, kernelDilate, new cv.Point(-1, -1), 2);
-          quad = extractBestQuadFromBinary(cv, dilated, smallW, smallH);
-          if (quad) method = 'canny';
+          const wThresh = cv.threshold(whiteBlurred, wOtsu, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+          // 모폴로지 열림으로 빛 반사 꼬리(얇은 돌출부) 제거
+          cv.morphologyEx(wOtsu, wOpen, cv.MORPH_OPEN, kernelOpenMed);
+          extractQuadCandidatesFromBinary(cv, wOpen, smallW, smallH, 'white-otsu', candidates);
+
+          // 어두운 배경이 Otsu 임계값을 낮춘 경우 대비: 상향 임계 후보 추가
+          const hiThresh = Math.min(220, Math.round(wThresh + 22));
+          if (hiThresh > wThresh + 5 && hiThresh < 235) {
+            cv.threshold(whiteBlurred, wOtsu, hiThresh, 255, cv.THRESH_BINARY);
+            cv.morphologyEx(wOtsu, wOpen, cv.MORPH_OPEN, kernelOpenSm);
+            extractQuadCandidatesFromBinary(cv, wOpen, smallW, smallH, 'white-hi', candidates);
+          }
         } finally {
-          edges.delete();
-          dilated.delete();
+          wOtsu.delete();
+          wOpen.delete();
         }
       }
 
-      // 4) 전략 C: jscanify 폴백
-      if (!quad && jscanifyClass) {
-        const scanner = new jscanifyClass();
-        const contour = scanner.findPaperContour(small);
-        if (contour) {
-          try {
-            const cp = scanner.getCornerPoints(contour);
-            if (cp.topLeftCorner && cp.topRightCorner && cp.bottomRightCorner && cp.bottomLeftCorner) {
-              const ordered = orderCorners([
-                cp.topLeftCorner,
-                cp.topRightCorner,
-                cp.bottomRightCorner,
-                cp.bottomLeftCorner,
-              ]);
-              if (isValidQuad(ordered, smallW, smallH)) {
-                quad = ordered;
-                method = 'jscanify';
-              }
-            }
-          } finally {
-            contour.delete();
+      // 2) 회색조 Otsu + 열림 (유색 용지·어두운 배경 대응)
+      cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 2);
+      cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0);
+
+      const gOtsu = new cv.Mat();
+      const gOpen = new cv.Mat();
+      try {
+        const gThresh = cv.threshold(blurred, gOtsu, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        cv.morphologyEx(gOtsu, gOpen, cv.MORPH_OPEN, kernelOpenSm);
+        extractQuadCandidatesFromBinary(cv, gOpen, smallW, smallH, 'otsu', candidates);
+
+        const gHi = Math.min(228, Math.round(gThresh + 24));
+        if (gHi > gThresh + 5 && gHi < 235) {
+          cv.threshold(blurred, gOtsu, gHi, 255, cv.THRESH_BINARY);
+          cv.morphologyEx(gOtsu, gOpen, cv.MORPH_OPEN, kernelOpenSm);
+          extractQuadCandidatesFromBinary(cv, gOpen, smallW, smallH, 'otsu-hi', candidates);
+        }
+      } finally {
+        gOtsu.delete();
+        gOpen.delete();
+      }
+
+      // 3) Canny 엣지 + 팽창 (밝은 책상 위 흰 종이 대응)
+      const edges = new cv.Mat();
+      const dilated = new cv.Mat();
+      try {
+        cv.Canny(blurred, edges, 45, 140);
+        cv.dilate(edges, dilated, kernelDilate, new cv.Point(-1, -1), 2);
+        extractQuadCandidatesFromBinary(cv, dilated, smallW, smallH, 'canny', candidates);
+      } finally {
+        edges.delete();
+        dilated.delete();
+      }
+
+      // 4) 모든 후보를 종합 점수화해 최고 후보 선택 (중복 후보 제거)
+      const scoreCtx = {
+        w: smallW,
+        h: smallH,
+        grayData: gray.data,
+        whiteData: whiteMat ? whiteMat.data : null,
+        rgbData: channels >= 3 ? small.data : null,
+        channels,
+        prevCorners: prevCornersSmall,
+      };
+
+      let bestQuad = null;
+      let bestMethod = null;
+      let bestScore = minScore;
+      const seen = [];
+
+      for (const cand of candidates) {
+        let dup = false;
+        for (const s of seen) {
+          let maxD = 0;
+          for (let i = 0; i < 4; i += 1) {
+            const d = dist(cand.corners[i], s[i]);
+            if (d > maxD) maxD = d;
           }
+          if (maxD < 4) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) continue;
+        seen.push(cand.corners);
+
+        const sc = scoreCandidateQuad(cand.corners, scoreCtx);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestQuad = cand.corners;
+          bestMethod = cand.method;
         }
       }
 
       const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-      if (!quad) return { corners: null, method: null, elapsedMs };
+      if (!bestQuad) return { corners: null, method: null, score: 0, elapsedMs };
 
       const inv = 1 / scale;
-      const fullCorners = quad.map((p) => ({
+      const fullCorners = bestQuad.map((p) => ({
         x: Math.max(0, Math.min(origW - 1, p.x * inv)),
         y: Math.max(0, Math.min(origH - 1, p.y * inv)),
       }));
-      return { corners: fullCorners, method, elapsedMs };
+      return { corners: fullCorners, method: bestMethod, score: Number(bestScore.toFixed(3)), elapsedMs };
     } finally {
       small.delete();
       gray.delete();
       closed.delete();
       blurred.delete();
       kernelClose.delete();
+      kernelOpenMed.delete();
+      kernelOpenSm.delete();
       kernelDilate.delete();
+      if (whiteMat) whiteMat.delete();
+      if (whiteClosed) whiteClosed.delete();
+      if (whiteBlurred) whiteBlurred.delete();
     }
   }
 
@@ -544,68 +1111,217 @@
   }
 
   /**
-   * 실시간 카메라 프레임 간 모서리 스무딩 + 안정화 감지
+   * 실시간 카메라 프레임 간 모서리 추적기:
+   * - 속도 적응 지수 이동 평균(EMA) + 미세 떨림 불감대(deadzone)
+   * - 큰 변화(IoU 급감 / 점프)는 N프레임 연속 확인 후 전환 (히스테리시스, 1프레임 오탐 차단)
+   * - 안정 시 'locked' 상태로 테두리 고정 (잠금 상태에서만 자동 촬영)
+   * - 일시적 검출 실패 시 missLimit 프레임 동안 직전 좌표 유지 (깜빡임 방지)
    */
   class CornerTracker {
     constructor(options) {
       const opts = options || {};
-      this.alpha = opts.alpha ?? 0.35;
+      this.alphaSlow = opts.alphaSlow ?? 0.16;
+      this.alphaMed = opts.alphaMed ?? 0.28;
+      this.alphaFast = opts.alphaFast ?? 0.58;
+      this.deadzoneRatio = opts.deadzoneRatio ?? 0.0055;
+      this.lockDeadzoneRatio = opts.lockDeadzoneRatio ?? 0.013;
+      this.lockBreakRatio = opts.lockBreakRatio ?? 0.028;
+      this.lockBreakFrames = opts.lockBreakFrames ?? 2;
+      this.jumpThresholdRatio = opts.jumpThresholdRatio ?? 0.11;
+      this.jumpIouThreshold = opts.jumpIouThreshold ?? 0.72;
+      this.switchConfirmFrames = opts.switchConfirmFrames ?? 3;
       this.stableThresholdRatio = opts.stableThresholdRatio ?? 0.015;
-      this.stableFramesRequired = opts.stableFramesRequired ?? 10;
-      this.missLimit = opts.missLimit ?? 5;
-      this.current = null;
-      this.stableCount = 0;
-      this.missCount = 0;
+      this.stableFramesRequired = opts.stableFramesRequired ?? 7;
+      this.missLimit = opts.missLimit ?? 6;
+      this.reset();
     }
 
     reset() {
       this.current = null;
       this.stableCount = 0;
+      this.seenCount = 0;
       this.missCount = 0;
+      this.locked = false;
+      this.lockBreakCount = 0;
+      this.pendingCandidate = null;
+      this.pendingCount = 0;
+    }
+
+    _cloneQuad(q) {
+      return q ? q.map((p) => ({ x: p.x, y: p.y })) : null;
+    }
+
+    _quadDiffStats(a, b) {
+      let maxShift = 0;
+      let sumShift = 0;
+      for (let i = 0; i < 4; i += 1) {
+        const s = dist(a[i], b[i]);
+        if (s > maxShift) maxShift = s;
+        sumShift += s;
+      }
+      return { maxShift, meanShift: sumShift / 4 };
     }
 
     update(detectedCorners, frameW, frameH) {
-      if (!detectedCorners) {
+      if (!detectedCorners || detectedCorners.length !== 4) {
         this.missCount += 1;
-        this.stableCount = 0;
-        if (this.missCount >= this.missLimit) {
+        this.pendingCandidate = null;
+        this.pendingCount = 0;
+        const effectiveMissLimit = this.seenCount <= 1 ? 1 : this.missLimit;
+        if (this.missCount >= 3) {
+          this.locked = false;
+          this.stableCount = Math.max(0, this.stableCount - 2);
+        }
+        if (this.missCount >= effectiveMissLimit) {
           this.current = null;
+          this.stableCount = 0;
+          this.seenCount = 0;
+          this.locked = false;
+          this.lockBreakCount = 0;
         }
         return {
           corners: this.current,
           detected: false,
-          stableCount: 0,
-          isStable: false,
+          stableCount: this.stableCount,
+          isStable: this.locked,
+          isLocked: this.locked,
+          state: this.current ? (this.locked ? 'locked' : 'tracking') : 'searching',
+          stableRatio: Math.min(1, this.stableCount / this.stableFramesRequired),
         };
       }
 
       this.missCount = 0;
-      if (!this.current) {
-        this.current = detectedCorners.map((p) => ({ x: p.x, y: p.y }));
-        this.stableCount = 1;
-      } else {
-        const diag = Math.hypot(frameW, frameH);
-        let maxShift = 0;
-        for (let i = 0; i < 4; i += 1) {
-          const shift = dist(this.current[i], detectedCorners[i]);
-          if (shift > maxShift) maxShift = shift;
-        }
+      this.seenCount += 1;
+      const diag = Math.max(1, Math.hypot(frameW, frameH));
 
-        // 큰 점프(새 문서)면 즉시 스냅, 작은 움직임이면 EMA 스무딩
-        if (maxShift > diag * 0.18) {
-          this.current = detectedCorners.map((p) => ({ x: p.x, y: p.y }));
-          this.stableCount = 1;
-        } else {
-          for (let i = 0; i < 4; i += 1) {
-            this.current[i] = {
-              x: this.current[i].x * (1 - this.alpha) + detectedCorners[i].x * this.alpha,
-              y: this.current[i].y * (1 - this.alpha) + detectedCorners[i].y * this.alpha,
-            };
-          }
-          if (maxShift < diag * this.stableThresholdRatio) {
-            this.stableCount += 1;
+      if (!this.current) {
+        this.current = this._cloneQuad(detectedCorners);
+        this.stableCount = 1;
+        this.locked = false;
+        this.lockBreakCount = 0;
+        this.pendingCandidate = null;
+        this.pendingCount = 0;
+      } else {
+        const { maxShift, meanShift } = this._quadDiffStats(this.current, detectedCorners);
+        const shiftRatio = maxShift / diag;
+        const meanRatio = meanShift / diag;
+        const iou = quadIoU(this.current, detectedCorners);
+
+        const isLargeJump = shiftRatio > this.jumpThresholdRatio || iou < this.jumpIouThreshold;
+        if (isLargeJump) {
+          // 히스테리시스: 큰 변화는 switchConfirmFrames 연속 확인 시에만 전환 (단발성 오탐 차단)
+          if (this.pendingCandidate) {
+            const pDiff = this._quadDiffStats(this.pendingCandidate, detectedCorners);
+            if (pDiff.maxShift <= diag * 0.08) {
+              this.pendingCount += 1;
+              // 새 후보 평균화
+              for (let i = 0; i < 4; i += 1) {
+                this.pendingCandidate[i] = {
+                  x: this.pendingCandidate[i].x * 0.5 + detectedCorners[i].x * 0.5,
+                  y: this.pendingCandidate[i].y * 0.5 + detectedCorners[i].y * 0.5,
+                };
+              }
+            } else {
+              this.pendingCandidate = this._cloneQuad(detectedCorners);
+              this.pendingCount = 1;
+            }
           } else {
-            this.stableCount = 0;
+            this.pendingCandidate = this._cloneQuad(detectedCorners);
+            this.pendingCount = 1;
+          }
+
+          if (this.pendingCount >= this.switchConfirmFrames) {
+            this.current = this._cloneQuad(this.pendingCandidate);
+            this.pendingCandidate = null;
+            this.pendingCount = 0;
+            this.locked = false;
+            this.lockBreakCount = 0;
+            this.stableCount = 1;
+          } else {
+            // 전환 확정 전에는 직전 사각형을 유지하되 잠금 안정도는 보수적으로 처리
+            this.lockBreakCount += 1;
+            if (this.lockBreakCount >= this.switchConfirmFrames) {
+              this.locked = false;
+              this.stableCount = 0;
+            }
+          }
+        } else {
+          this.pendingCandidate = null;
+          this.pendingCount = 0;
+
+          if (this.locked) {
+            // 잠금 상태: 미세 흔들림은 완전 고정, 확실한 이동이 연속 발생하면 잠금 해제
+            if (shiftRatio < this.lockDeadzoneRatio && meanRatio < this.lockDeadzoneRatio * 0.72) {
+              this.lockBreakCount = 0;
+              // 아주 느린 미세 드리프트 보정(눈에 띄지 않는 수준)
+              if (meanRatio > this.deadzoneRatio) {
+                const tinyAlpha = 0.04;
+                for (let i = 0; i < 4; i += 1) {
+                  this.current[i] = {
+                    x: this.current[i].x * (1 - tinyAlpha) + detectedCorners[i].x * tinyAlpha,
+                    y: this.current[i].y * (1 - tinyAlpha) + detectedCorners[i].y * tinyAlpha,
+                  };
+                }
+              }
+              this.stableCount = Math.min(this.stableFramesRequired + 4, this.stableCount + 1);
+            } else if (shiftRatio >= this.lockBreakRatio || iou < 0.86) {
+              this.lockBreakCount += 1;
+              if (this.lockBreakCount >= this.lockBreakFrames) {
+                this.locked = false;
+                this.lockBreakCount = 0;
+                this.stableCount = 0;
+                for (let i = 0; i < 4; i += 1) {
+                  this.current[i] = {
+                    x: this.current[i].x * (1 - this.alphaFast) + detectedCorners[i].x * this.alphaFast,
+                    y: this.current[i].y * (1 - this.alphaFast) + detectedCorners[i].y * this.alphaFast,
+                  };
+                }
+              }
+            } else {
+              // 중간 미세 변화: 잠금은 유지하되 천천히 따라감
+              this.lockBreakCount = 0;
+              const gentle = 0.08;
+              for (let i = 0; i < 4; i += 1) {
+                this.current[i] = {
+                  x: this.current[i].x * (1 - gentle) + detectedCorners[i].x * gentle,
+                  y: this.current[i].y * (1 - gentle) + detectedCorners[i].y * gentle,
+                };
+              }
+            }
+          } else {
+            // 추적(tracking) 상태: 속도 적응 EMA + 불감대
+            if (shiftRatio < this.deadzoneRatio && meanRatio < this.deadzoneRatio * 0.75) {
+              // 불감대 내부: 아주 약한 보정으로 떨림 차단
+              const dzAlpha = 0.05;
+              for (let i = 0; i < 4; i += 1) {
+                this.current[i] = {
+                  x: this.current[i].x * (1 - dzAlpha) + detectedCorners[i].x * dzAlpha,
+                  y: this.current[i].y * (1 - dzAlpha) + detectedCorners[i].y * dzAlpha,
+                };
+              }
+            } else {
+              let alpha = this.alphaSlow;
+              if (shiftRatio > 0.032) alpha = this.alphaFast;
+              else if (shiftRatio > 0.014) alpha = this.alphaMed;
+              for (let i = 0; i < 4; i += 1) {
+                this.current[i] = {
+                  x: this.current[i].x * (1 - alpha) + detectedCorners[i].x * alpha,
+                  y: this.current[i].y * (1 - alpha) + detectedCorners[i].y * alpha,
+                };
+              }
+            }
+
+            if (shiftRatio < this.stableThresholdRatio && meanRatio < this.stableThresholdRatio * 0.7) {
+              this.stableCount += 1;
+              if (this.stableCount >= this.stableFramesRequired) {
+                this.locked = true;
+                this.lockBreakCount = 0;
+              }
+            } else if (shiftRatio < this.stableThresholdRatio * 1.8) {
+              this.stableCount = Math.max(0, this.stableCount - 1);
+            } else {
+              this.stableCount = 0;
+            }
           }
         }
       }
@@ -614,7 +1330,10 @@
         corners: this.current,
         detected: true,
         stableCount: this.stableCount,
-        isStable: this.stableCount >= this.stableFramesRequired,
+        isStable: this.locked,
+        isLocked: this.locked,
+        state: this.locked ? 'locked' : 'tracking',
+        stableRatio: Math.min(1, this.stableCount / this.stableFramesRequired),
       };
     }
   }
@@ -622,6 +1341,7 @@
   return {
     orderCorners,
     quadArea,
+    quadIoU,
     isValidQuad,
     detectCornersFromMat,
     warpFromMat,
