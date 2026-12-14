@@ -8,6 +8,7 @@
   const hintBanner = document.getElementById('hintBanner');
   const toastEl = document.getElementById('toast');
   const cvStatus = document.getElementById('cvStatus');
+  const countBadge = document.getElementById('countBadge');
   const resPill = document.getElementById('resPill');
   const clearBtn = document.getElementById('clearBtn');
   const thumbStrip = document.getElementById('thumbStrip');
@@ -31,10 +32,18 @@
   const readyShareCloseBtn = document.getElementById('readyShareCloseBtn');
 
   const editorModal = document.getElementById('editorModal');
+  const editorTitle = document.getElementById('editorTitle');
+  const editorNotice = document.getElementById('editorNotice');
+  const editorHint = document.getElementById('editorHint');
   const editorCanvas = document.getElementById('editorCanvas');
   const editorCtx = editorCanvas.getContext('2d');
   const editorCancelBtn = document.getElementById('editorCancelBtn');
   const editorConfirmBtn = document.getElementById('editorConfirmBtn');
+  const editorRotateBtn = document.getElementById('editorRotateBtn');
+  const editorReorderGroup = document.getElementById('editorReorderGroup');
+  const editorMoveLeftBtn = document.getElementById('editorMoveLeftBtn');
+  const editorMoveRightBtn = document.getElementById('editorMoveRightBtn');
+  const editorDeleteBtn = document.getElementById('editorDeleteBtn');
 
   const workCanvas = document.createElement('canvas');
   const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
@@ -45,15 +54,16 @@
     filterMode: 'document', // original | document | color | bw
     exportFormat: 'pdf',    // pdf | jpg
     highQuality: true,      // 기본 ON: maxOutputDim 3600 + JPEG 0.94 (표준: 2000 + 0.86)
-    ocrEnabled: false,      // PDF 저장 시 온디바이스 한·영 OCR 포함 여부
-    continuous: true,       // 기본 ON: 찍자마자 보정해 보관함에 추가
-    autoCapture: true,      // 기본 ON: 문서에 비추고 멈추면 자동 무음 촬영
-    splitBook: false,       // 책 양면 2페이지 자동 분할
+    ocrEnabled: false,
+    continuous: true,
+    autoCapture: true,
+    splitBook: false,
     capturing: false,
     saving: false,
     lastAutoCaptureAt: 0,
     lastSharpness: 0,
-    pages: [],              // [{ id, blob, thumbUrl, width, height }]
+    lastAddedIds: new Set(),
+    pages: [],              // [{ id, blob, rawBlob, corners, rotation, mode, order, thumbUrl, width, height }]
     pendingShareFiles: null,
     tracker: new window.DocScanEngine.CornerTracker({
       alpha: 0.35,
@@ -61,10 +71,18 @@
       stableFramesRequired: 10,
       missLimit: 5,
     }),
-    editSourceCanvas: null,
-    editCorners: null,
+    // 편집 모달 상태 (신규 촬영 확인 또는 기존 페이지 재수정 겸용)
+    editPageId: null,       // null이면 신규 촬영, 숫자면 기존 페이지 id
+    editHasRaw: true,       // 원본 프레임 유무 (false면 모서리 드래그 잠금 + 안내 표시)
+    editRawCanvas: null,    // 회전 적용 전 원본 캔버스 (또는 보정본)
+    editSourceCanvas: null, // 현재 editRotation이 적용된 표시/처리용 캔버스
+    editCorners: null,      // editSourceCanvas 좌표계 4꼭짓점
+    editRotation: 0,        // 0 | 90 | 180 | 270
+    editFilterMode: 'document',
     editDragIndex: -1,
+    editDragPointer: null,  // { px, py } 확대 돋보기 위치 계산용
     editTransform: { scale: 1, offX: 0, offY: 0 },
+    editBusy: false,
   };
 
   let toastTimer = null;
@@ -72,7 +90,17 @@
     toastEl.textContent = msg;
     toastEl.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2500);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+
+  function setBusyButton(btn, busy, busyLabel, idleLabel) {
+    if (!btn) return;
+    btn.disabled = busy;
+    if (busy) {
+      btn.innerHTML = `<span class="spinner" aria-hidden="true"></span>${busyLabel}`;
+    } else if (idleLabel !== undefined) {
+      btn.textContent = idleLabel;
+    }
   }
 
   function formatDateStamp() {
@@ -92,20 +120,30 @@
     );
   }
 
+  // 소리 없는 시각 셔터 피드백 (iOS Safari는 navigator.vibrate 미지원이므로 시각 효과 중심)
   function triggerSilentFeedback() {
     flashEl.classList.add('active');
     requestAnimationFrame(() => {
-      setTimeout(() => flashEl.classList.remove('active'), 40);
+      setTimeout(() => flashEl.classList.remove('active'), 65);
     });
-    if (navigator.vibrate) {
-      try { navigator.vibrate(20); } catch (_) {}
-    }
   }
 
-  function updateSaveUi() {
+  function pulseCountBadge() {
+    if (!countBadge) return;
+    countBadge.classList.remove('badge-pop');
+    void countBadge.offsetWidth;
+    countBadge.classList.add('badge-pop');
+  }
+
+  function updateSaveUi(animateCount) {
     const count = state.pages.length;
-    saveBtn.disabled = count === 0 || state.saving;
+    if (countBadge) {
+      countBadge.style.display = count > 0 ? '' : 'none';
+      countBadge.textContent = `${count}장`;
+      if (animateCount && count > 0) pulseCountBadge();
+    }
     if (!state.saving) {
+      saveBtn.disabled = count === 0;
       saveBtn.textContent = count > 0 ? `저장 (${count})` : '저장';
     }
     clearBtn.style.display = count > 0 ? '' : 'none';
@@ -122,7 +160,11 @@
     thumbStrip.innerHTML = '';
     state.pages.forEach((p, idx) => {
       const item = document.createElement('div');
-      item.className = 'thumb-item';
+      item.className = 'thumb-item' + (state.lastAddedIds.has(p.id) ? ' thumb-new' : '');
+      item.setAttribute('role', 'button');
+      item.setAttribute('tabindex', '0');
+      item.setAttribute('aria-label', `${idx + 1}쪽 편집`);
+      item.dataset.pageId = String(p.id);
 
       const img = document.createElement('img');
       img.src = p.thumbUrl;
@@ -139,16 +181,31 @@
       del.className = 'thumb-del';
       del.setAttribute('aria-label', `${idx + 1}쪽 삭제`);
       del.textContent = '×';
-      del.addEventListener('click', async () => {
-        await window.DocScanStore.deletePage(p.id);
-        URL.revokeObjectURL(p.thumbUrl);
-        state.pages = state.pages.filter((x) => x.id !== p.id);
-        updateSaveUi();
+      del.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        await removePageById(p.id);
+        showToast('삭제됨');
       });
       item.appendChild(del);
+
+      item.addEventListener('click', () => {
+        openPageEditor(p.id);
+      });
+
       thumbStrip.appendChild(item);
     });
-    thumbStrip.scrollLeft = thumbStrip.scrollWidth;
+    if (state.lastAddedIds.size > 0) {
+      thumbStrip.scrollLeft = thumbStrip.scrollWidth;
+      state.lastAddedIds.clear();
+    }
+  }
+
+  async function removePageById(id) {
+    const target = state.pages.find((x) => x.id === id);
+    await window.DocScanStore.deletePage(id);
+    if (target && target.thumbUrl) URL.revokeObjectURL(target.thumbUrl);
+    state.pages = state.pages.filter((x) => x.id !== id);
+    updateSaveUi(false);
   }
 
   async function restoreStoredPages() {
@@ -158,7 +215,7 @@
         ...it,
         thumbUrl: URL.createObjectURL(it.blob),
       }));
-      updateSaveUi();
+      updateSaveUi(false);
     } catch (_) {}
   }
 
@@ -170,9 +227,69 @@
           else reject(new Error('JPEG 변환 실패'));
         },
         'image/jpeg',
-        quality || 0.88
+        quality || 0.92
       );
     });
+  }
+
+  function blobToCanvas(blob) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        c.getContext('2d').drawImage(img, 0, 0);
+        URL.revokeObjectURL(url);
+        resolve(c);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('이미지를 불러오지 못했습니다.'));
+      };
+      img.src = url;
+    });
+  }
+
+  function rotateCanvas(srcCanvas, deg) {
+    const r = ((deg % 360) + 360) % 360;
+    if (r === 0) {
+      const copy = document.createElement('canvas');
+      copy.width = srcCanvas.width;
+      copy.height = srcCanvas.height;
+      copy.getContext('2d').drawImage(srcCanvas, 0, 0);
+      return copy;
+    }
+    const out = document.createElement('canvas');
+    const swap = r === 90 || r === 270;
+    out.width = swap ? srcCanvas.height : srcCanvas.width;
+    out.height = swap ? srcCanvas.width : srcCanvas.height;
+    const ctx = out.getContext('2d');
+    ctx.translate(out.width / 2, out.height / 2);
+    ctx.rotate((r * Math.PI) / 180);
+    ctx.drawImage(srcCanvas, -srcCanvas.width / 2, -srcCanvas.height / 2);
+    return out;
+  }
+
+  function rotateCorners90CW(corners, srcW, srcH) {
+    // (x, y) -> (srcH - 1 - y, x)
+    const rotated = corners.map((p) => ({
+      x: Math.max(0, Math.min(srcH - 1, srcH - 1 - p.y)),
+      y: Math.max(0, Math.min(srcW - 1, p.x)),
+    }));
+    return window.DocScanEngine.orderCorners(rotated) || rotated;
+  }
+
+  function defaultCornersForCanvas(c, padRatio) {
+    const padX = Math.round(c.width * (padRatio || 0));
+    const padY = Math.round(c.height * (padRatio || 0));
+    return [
+      { x: padX, y: padY },
+      { x: c.width - 1 - padX, y: padY },
+      { x: c.width - 1 - padX, y: c.height - 1 - padY },
+      { x: padX, y: c.height - 1 - padY },
+    ];
   }
 
   function splitCanvasSpread(canvas) {
@@ -195,25 +312,17 @@
     return [left, right];
   }
 
-  async function processScanToBlobs(sourceCanvas, corners, filterMode) {
-    let outCanvas = sourceCanvas;
+  async function processSingleCanvasToBlob(sourceCanvas, corners, filterMode) {
     const maxOutputDim = state.highQuality ? 3600 : 2000;
     const jpegQuality = state.highQuality ? 0.94 : 0.86;
+    let outCanvas = sourceCanvas;
 
     if (state.cvReady && typeof cv !== 'undefined') {
       const srcMat = cv.imread(sourceCanvas);
       let warped = null;
       let enhanced = null;
       try {
-        const useCorners =
-          corners && corners.length === 4
-            ? corners
-            : [
-                { x: 0, y: 0 },
-                { x: sourceCanvas.width - 1, y: 0 },
-                { x: sourceCanvas.width - 1, y: sourceCanvas.height - 1 },
-                { x: 0, y: sourceCanvas.height - 1 },
-              ];
+        const useCorners = corners && corners.length === 4 ? corners : defaultCornersForCanvas(sourceCanvas, 0);
         warped = window.DocScanEngine.warpFromMat(cv, srcMat, useCorners, { maxOutputDim });
         enhanced = window.DocScanEngine.enhanceMat(cv, warped, filterMode);
 
@@ -228,34 +337,58 @@
       }
     }
 
-    const canvases = state.splitBook ? splitCanvasSpread(outCanvas) : [outCanvas];
-    const results = [];
-    for (const c of canvases) {
-      const blob = await canvasToJpegBlob(c, jpegQuality);
-      results.push({ blob, width: c.width, height: c.height });
-    }
-    return results;
+    const blob = await canvasToJpegBlob(outCanvas, jpegQuality);
+    return { blob, width: outCanvas.width, height: outCanvas.height, outCanvas };
   }
 
   async function addScannedCanvas(sourceCanvas, corners, filterMode) {
-    const outputs = await processScanToBlobs(sourceCanvas, corners, filterMode);
-    for (const out of outputs) {
-      const saved = await window.DocScanStore.addPage(out.blob, {
-        width: out.width,
-        height: out.height,
-        mode: filterMode,
-      });
-      state.pages.push({
-        ...saved,
-        thumbUrl: URL.createObjectURL(out.blob),
+    const useCorners =
+      corners && corners.length === 4
+        ? corners.map((p) => ({ x: p.x, y: p.y }))
+        : defaultCornersForCanvas(sourceCanvas, 0);
+
+    // 영역 재수정을 위해 원본 프레임(JPEG 0.92)을 함께 보관
+    const rawBlob = await canvasToJpegBlob(sourceCanvas, 0.92);
+    const single = await processSingleCanvasToBlob(sourceCanvas, useCorners, filterMode);
+    const jpegQuality = state.highQuality ? 0.94 : 0.86;
+
+    const entries = [];
+    if (state.splitBook) {
+      const halves = splitCanvasSpread(single.outCanvas);
+      for (const hc of halves) {
+        const b = await canvasToJpegBlob(hc, jpegQuality);
+        entries.push({ blob: b, width: hc.width, height: hc.height, rawBlob, corners: useCorners });
+      }
+    } else {
+      entries.push({
+        blob: single.blob,
+        width: single.width,
+        height: single.height,
+        rawBlob,
+        corners: useCorners,
       });
     }
-    updateSaveUi();
-    showToast(
-      outputs.length === 2
-        ? `양면 2쪽 추가됨 (총 ${state.pages.length}쪽)`
-        : `${state.pages.length}쪽 스캔됨 · [저장]을 눌러 iCloud에 보관`
-    );
+
+    let nextOrder = state.pages.reduce((m, p) => Math.max(m, typeof p.order === 'number' ? p.order : p.id), 0) + 1;
+    for (const ent of entries) {
+      const saved = await window.DocScanStore.addPage(ent.blob, {
+        rawBlob: ent.rawBlob,
+        corners: ent.corners,
+        rotation: 0,
+        width: ent.width,
+        height: ent.height,
+        mode: filterMode,
+        order: nextOrder,
+      });
+      nextOrder += 1;
+      state.lastAddedIds.add(saved.id);
+      state.pages.push({
+        ...saved,
+        thumbUrl: URL.createObjectURL(ent.blob),
+      });
+    }
+    updateSaveUi(true);
+    showToast(entries.length === 2 ? '양면 2장 추가됨' : `${entries.length}장 추가됨 (총 ${state.pages.length}장)`);
   }
 
   function getContainBox(containerW, containerH, contentW, contentH) {
@@ -401,9 +534,6 @@
     }, 100);
   }
 
-  /**
-   * 짧은 순간(약 165ms)에 여러 프레임을 모아 라플라시안 분산이 가장 높은(초점이 가장 선명한) 1장을 고른다.
-   */
   async function captureSharpestFrame(corners, sampleCount, intervalMs) {
     const count = sampleCount || 4;
     const gap = intervalMs || 55;
@@ -411,9 +541,7 @@
     let bestScore = -1;
 
     for (let i = 0; i < count; i += 1) {
-      if (i > 0) {
-        await new Promise((r) => setTimeout(r, gap));
-      }
+      if (i > 0) await new Promise((r) => setTimeout(r, gap));
       if (!video.videoWidth || !video.videoHeight) continue;
       const c = document.createElement('canvas');
       c.width = video.videoWidth;
@@ -440,12 +568,12 @@
   async function captureFromVideo() {
     if (!state.cameraReady || !video.videoWidth || state.capturing) return;
     state.capturing = true;
+    shutterBtn.disabled = true;
     try {
       let corners = state.tracker.current
         ? state.tracker.current.map((p) => ({ x: p.x, y: p.y }))
         : null;
 
-      // 4프레임 버스트 중 가장 선명한 1장 선택 (미세 손떨림·초점 헌팅 방지)
       const picked = await captureSharpestFrame(corners, 4, 55);
       const fullCanvas = picked.canvas;
       if (!fullCanvas) return;
@@ -467,12 +595,13 @@
       if (state.continuous) {
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
       } else {
-        openManualEditor(fullCanvas, corners);
+        openNewCaptureEditor(fullCanvas, corners);
       }
     } catch (err) {
       showToast(`촬영 오류: ${err.message}`);
     } finally {
       state.capturing = false;
+      shutterBtn.disabled = false;
     }
   }
 
@@ -499,15 +628,14 @@
         });
         state.pendingShareFiles = null;
         readyShareBar.style.display = 'none';
-        showToast('공유 완료! [비우기]로 다음 문서를 준비할 수 있습니다.');
+        showToast('저장됨 · 다음 문서는 [비우기]로 정리하세요');
         return { shared: true, method: 'web-share' };
       } catch (err) {
         if (err && err.name === 'AbortError') {
-          showToast('저장을 취소했습니다. 스캔 페이지는 그대로 남아 있습니다.');
+          showToast('저장 취소됨');
           return { shared: false, method: 'cancelled' };
         }
         if (err && err.name === 'NotAllowedError') {
-          // OCR 등 긴 작업 뒤 사용자 제스처 만료 -> 1탭 버튼으로 즉시 재호출 가능하게 표시
           state.pendingShareFiles = files;
           readyShareText.textContent = `${files[0].name} 준비 완료 — 아래 버튼을 눌러 iCloud에 저장하세요`;
           readyShareBar.style.display = 'flex';
@@ -517,16 +645,14 @@
       }
     }
 
-    // 데스크톱 등 Web Share 미지원 브라우저 폴백: 직접 다운로드
     downloadFilesFallback(files);
-    showToast(`${files.length}개 파일을 기기에 저장했습니다.`);
+    showToast(`저장됨 (${files.length}개 파일)`);
     return { shared: true, method: 'download' };
   }
 
   async function handleSaveClick() {
     if (state.pages.length === 0 || state.saving) return;
     state.saving = true;
-    saveBtn.disabled = true;
     readyShareBar.style.display = 'none';
 
     const stamp = formatDateStamp();
@@ -536,6 +662,7 @@
       let filesToShare = [];
 
       if (state.exportFormat === 'jpg') {
+        setBusyButton(saveBtn, true, '준비 중…');
         filesToShare = state.pages.map((p, idx) => {
           const num = String(idx + 1).padStart(3, '0');
           return new File([p.blob], `스캔_${stamp}_${timeTag}_${num}.jpg`, { type: 'image/jpeg' });
@@ -547,12 +674,12 @@
         const blobs = state.pages.map((p) => p.blob);
         let pdfBlob;
         if (state.ocrEnabled) {
-          saveBtn.textContent = 'OCR 중...';
+          setBusyButton(saveBtn, true, 'OCR 중…');
           pdfBlob = await window.DocScanBrowserOcr.buildSearchablePdfBlob(blobs, (msg) => {
             hintBanner.textContent = msg;
           });
         } else {
-          saveBtn.textContent = 'PDF 중...';
+          setBusyButton(saveBtn, true, 'PDF 중…');
           pdfBlob = await window.DocScanPdfBuilder.buildPdfBlobFromJpegBlobs(blobs);
         }
         const pdfName = `스캔_${stamp}_${timeTag}.pdf`;
@@ -564,40 +691,166 @@
       showToast(`저장 오류: ${err.message}`);
     } finally {
       state.saving = false;
-      updateSaveUi();
+      updateSaveUi(false);
     }
   }
 
-  // ===== 수동 꼭짓점 편집 모달 =====
-  function openManualEditor(sourceCanvas, detectedCorners) {
+  // ===== 영역 재수정 / 회전 / 보정 / 순서변경 / 삭제 모달 =====
+  function syncEditorFilterButtons() {
+    document.querySelectorAll('[data-editor-filter]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.editorFilter === state.editFilterMode);
+    });
+  }
+
+  function updateEditorHeaderForExisting() {
+    const idx = state.pages.findIndex((p) => p.id === state.editPageId);
+    if (idx < 0) return;
+    editorTitle.textContent = `${idx + 1} / ${state.pages.length}쪽 편집`;
+    editorReorderGroup.style.display = state.pages.length > 1 ? 'inline-flex' : 'none';
+    editorMoveLeftBtn.disabled = idx === 0;
+    editorMoveRightBtn.disabled = idx === state.pages.length - 1;
+  }
+
+  function openNewCaptureEditor(sourceCanvas, detectedCorners) {
+    state.editPageId = null;
+    state.editHasRaw = true;
+    state.editRawCanvas = sourceCanvas;
+    state.editRotation = 0;
     state.editSourceCanvas = sourceCanvas;
-    const w = sourceCanvas.width;
-    const h = sourceCanvas.height;
-    const padX = Math.round(w * 0.08);
-    const padY = Math.round(h * 0.08);
+    state.editFilterMode = state.filterMode;
     state.editCorners =
       detectedCorners && detectedCorners.length === 4
         ? detectedCorners.map((p) => ({ x: p.x, y: p.y }))
-        : [
-            { x: padX, y: padY },
-            { x: w - padX, y: padY },
-            { x: w - padX, y: h - padY },
-            { x: padX, y: h - padY },
-          ];
+        : defaultCornersForCanvas(sourceCanvas, 0.08);
+    state.editDragIndex = -1;
+    state.editDragPointer = null;
+
+    editorTitle.textContent = '영역 확인';
+    editorCancelBtn.textContent = '다시 촬영';
+    editorConfirmBtn.textContent = '페이지 추가';
+    editorNotice.style.display = 'none';
+    editorReorderGroup.style.display = 'none';
+    editorDeleteBtn.style.display = 'none';
+    editorHint.textContent = '초록색 모서리를 드래그하면 돋보기로 확대되어 정확히 맞출 수 있습니다.';
     syncEditorFilterButtons();
     editorModal.classList.add('show');
     requestAnimationFrame(renderEditor);
   }
 
-  function syncEditorFilterButtons() {
-    document.querySelectorAll('[data-editor-filter]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.editorFilter === state.filterMode);
-    });
+  async function openPageEditor(pageId) {
+    const page = state.pages.find((p) => p.id === pageId);
+    if (!page) return;
+    try {
+      const hasRaw = Boolean(page.rawBlob);
+      const baseCanvas = await blobToCanvas(hasRaw ? page.rawBlob : page.blob);
+      const rot = page.rotation || 0;
+      // 저장된 corners는 이미 저장 시점의 회전된 캔버스 좌표계이므로, 회전된 캔버스를 바로 준비
+      const displayCanvas = hasRaw ? rotateCanvas(baseCanvas, rot) : baseCanvas;
+
+      state.editPageId = page.id;
+      state.editHasRaw = hasRaw;
+      state.editRawCanvas = baseCanvas;
+      state.editRotation = hasRaw ? rot : 0;
+      state.editSourceCanvas = displayCanvas;
+      state.editFilterMode = page.mode || state.filterMode;
+      state.editCorners =
+        hasRaw && page.corners && page.corners.length === 4
+          ? page.corners.map((p) => ({ x: p.x, y: p.y }))
+          : defaultCornersForCanvas(displayCanvas, 0);
+      state.editDragIndex = -1;
+      state.editDragPointer = null;
+
+      editorCancelBtn.textContent = '취소';
+      editorConfirmBtn.textContent = '적용';
+      editorDeleteBtn.style.display = '';
+      updateEditorHeaderForExisting();
+
+      if (!hasRaw) {
+        editorNotice.style.display = 'block';
+        editorNotice.textContent =
+          '이전 버전에서 촬영된 페이지라 원본이 없어 자르기 영역 수정은 불가합니다(회전·보정 변경·순서·삭제는 가능).';
+        editorHint.textContent = '새로 촬영한 페이지부터는 네 모서리를 자유롭게 다시 맞출 수 있습니다.';
+      } else {
+        editorNotice.style.display = 'none';
+        editorHint.textContent = '초록색 모서리를 드래그하면 돋보기로 확대되어 정확히 맞출 수 있습니다.';
+      }
+
+      syncEditorFilterButtons();
+      editorModal.classList.add('show');
+      requestAnimationFrame(renderEditor);
+    } catch (err) {
+      showToast(`편집 열기 실패: ${err.message}`);
+    }
+  }
+
+  function closeEditorModal() {
+    editorModal.classList.remove('show');
+    state.editPageId = null;
+    state.editRawCanvas = null;
+    state.editSourceCanvas = null;
+    state.editDragIndex = -1;
+    state.editDragPointer = null;
+  }
+
+  function drawMagnifierLoupe(rect) {
+    if (state.editDragIndex < 0 || !state.editSourceCanvas || !state.editCorners) return;
+    const corner = state.editCorners[state.editDragIndex];
+    const src = state.editSourceCanvas;
+    const ptr = state.editDragPointer || { px: rect.width / 2, py: rect.height / 2 };
+
+    const radius = 50;
+    const margin = 16;
+    // 손가락이 왼쪽에 있으면 오른쪽 위, 오른쪽에 있으면 왼쪽 위에 돋보기 배치
+    const lx = ptr.px < rect.width * 0.5 ? rect.width - radius - margin : radius + margin;
+    const ly = radius + margin;
+
+    const zoom = 2.4;
+    const sampleRadius = (radius / state.editTransform.scale) / zoom;
+
+    editorCtx.save();
+    editorCtx.beginPath();
+    editorCtx.arc(lx, ly, radius, 0, Math.PI * 2);
+    editorCtx.closePath();
+    editorCtx.fillStyle = '#000';
+    editorCtx.fill();
+    editorCtx.clip();
+
+    const sx = corner.x - sampleRadius;
+    const sy = corner.y - sampleRadius;
+    const sw = sampleRadius * 2;
+    const sh = sampleRadius * 2;
+    editorCtx.drawImage(src, sx, sy, sw, sh, lx - radius, ly - radius, radius * 2, radius * 2);
+
+    // 십자 조준선
+    editorCtx.strokeStyle = '#22c55e';
+    editorCtx.lineWidth = 1.5;
+    editorCtx.beginPath();
+    editorCtx.moveTo(lx - 14, ly);
+    editorCtx.lineTo(lx + 14, ly);
+    editorCtx.moveTo(lx, ly - 14);
+    editorCtx.lineTo(lx, ly + 14);
+    editorCtx.stroke();
+    editorCtx.restore();
+
+    // 돋보기 외곽 테두리
+    editorCtx.save();
+    editorCtx.beginPath();
+    editorCtx.arc(lx, ly, radius, 0, Math.PI * 2);
+    editorCtx.lineWidth = 3;
+    editorCtx.strokeStyle = '#ffffff';
+    editorCtx.stroke();
+    editorCtx.beginPath();
+    editorCtx.arc(lx, ly, radius + 2, 0, Math.PI * 2);
+    editorCtx.lineWidth = 1.5;
+    editorCtx.strokeStyle = '#22c55e';
+    editorCtx.stroke();
+    editorCtx.restore();
   }
 
   function renderEditor() {
     if (!state.editSourceCanvas) return;
     const rect = editorCanvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
     editorCanvas.width = Math.round(rect.width * dpr);
     editorCanvas.height = Math.round(rect.height * dpr);
@@ -609,30 +862,35 @@
     state.editTransform = box;
     editorCtx.drawImage(src, box.offX, box.offY, box.drawW, box.drawH);
 
-    const pts = state.editCorners.map((p) => ({
-      x: box.offX + p.x * box.scale,
-      y: box.offY + p.y * box.scale,
-    }));
+    if (state.editHasRaw && state.editCorners && state.editCorners.length === 4) {
+      const pts = state.editCorners.map((p) => ({
+        x: box.offX + p.x * box.scale,
+        y: box.offY + p.y * box.scale,
+      }));
 
-    editorCtx.beginPath();
-    editorCtx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < 4; i += 1) editorCtx.lineTo(pts[i].x, pts[i].y);
-    editorCtx.closePath();
-    editorCtx.fillStyle = 'rgba(34, 197, 94, 0.16)';
-    editorCtx.fill();
-    editorCtx.lineWidth = 2.5;
-    editorCtx.strokeStyle = '#22c55e';
-    editorCtx.stroke();
-
-    pts.forEach((p) => {
       editorCtx.beginPath();
-      editorCtx.arc(p.x, p.y, 16, 0, Math.PI * 2);
-      editorCtx.fillStyle = 'rgba(34, 197, 94, 0.85)';
+      editorCtx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < 4; i += 1) editorCtx.lineTo(pts[i].x, pts[i].y);
+      editorCtx.closePath();
+      editorCtx.fillStyle = 'rgba(34, 197, 94, 0.16)';
       editorCtx.fill();
-      editorCtx.lineWidth = 3;
-      editorCtx.strokeStyle = '#fff';
+      editorCtx.lineWidth = 2.5;
+      editorCtx.strokeStyle = '#22c55e';
       editorCtx.stroke();
-    });
+
+      pts.forEach((p, idx) => {
+        const active = idx === state.editDragIndex;
+        editorCtx.beginPath();
+        editorCtx.arc(p.x, p.y, active ? 19 : 15, 0, Math.PI * 2);
+        editorCtx.fillStyle = active ? 'rgba(34, 197, 94, 0.95)' : 'rgba(34, 197, 94, 0.8)';
+        editorCtx.fill();
+        editorCtx.lineWidth = 3;
+        editorCtx.strokeStyle = '#fff';
+        editorCtx.stroke();
+      });
+
+      drawMagnifierLoupe(rect);
+    }
   }
 
   function pointerToImageCoords(e) {
@@ -650,11 +908,11 @@
   }
 
   editorCanvas.addEventListener('pointerdown', (e) => {
-    if (!state.editCorners) return;
+    if (!state.editHasRaw || !state.editCorners) return;
     const { px, py } = pointerToImageCoords(e);
     const { scale, offX, offY } = state.editTransform;
     let bestIdx = -1;
-    let bestDist = 44;
+    let bestDist = 48;
     state.editCorners.forEach((c, i) => {
       const cx = offX + c.x * scale;
       const cy = offY + c.y * scale;
@@ -666,43 +924,134 @@
     });
     if (bestIdx >= 0) {
       state.editDragIndex = bestIdx;
+      state.editDragPointer = { px, py };
       editorCanvas.setPointerCapture(e.pointerId);
+      renderEditor();
     }
   });
 
   editorCanvas.addEventListener('pointermove', (e) => {
     if (state.editDragIndex < 0) return;
-    const { ix, iy } = pointerToImageCoords(e);
+    const { px, py, ix, iy } = pointerToImageCoords(e);
     state.editCorners[state.editDragIndex] = { x: ix, y: iy };
+    state.editDragPointer = { px, py };
     renderEditor();
   });
 
   editorCanvas.addEventListener('pointerup', () => {
-    state.editDragIndex = -1;
+    if (state.editDragIndex >= 0) {
+      state.editDragIndex = -1;
+      state.editDragPointer = null;
+      renderEditor();
+    }
+  });
+
+  editorRotateBtn.addEventListener('click', () => {
+    if (!state.editSourceCanvas || state.editBusy) return;
+    const oldW = state.editSourceCanvas.width;
+    const oldH = state.editSourceCanvas.height;
+    state.editRotation = (state.editRotation + 90) % 360;
+    state.editSourceCanvas = rotateCanvas(state.editSourceCanvas, 90);
+    if (state.editHasRaw && state.editCorners && state.editCorners.length === 4) {
+      state.editCorners = rotateCorners90CW(state.editCorners, oldW, oldH);
+    } else {
+      state.editCorners = defaultCornersForCanvas(state.editSourceCanvas, 0);
+    }
+    renderEditor();
+    showToast('90° 회전됨');
+  });
+
+  async function moveEditingPage(delta) {
+    if (state.editPageId === null || state.editBusy) return;
+    const idx = state.pages.findIndex((p) => p.id === state.editPageId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= state.pages.length) return;
+
+    const a = state.pages[idx];
+    const b = state.pages[nextIdx];
+    const oa = typeof a.order === 'number' ? a.order : a.id;
+    const ob = typeof b.order === 'number' ? b.order : b.id;
+    a.order = ob;
+    b.order = oa;
+    state.pages[idx] = b;
+    state.pages[nextIdx] = a;
+
+    await window.DocScanStore.updatePage(a);
+    await window.DocScanStore.updatePage(b);
+    updateEditorHeaderForExisting();
+    renderThumbStrip();
+    showToast(`순서 변경됨 (${nextIdx + 1}쪽)`);
+  }
+
+  editorMoveLeftBtn.addEventListener('click', () => moveEditingPage(-1));
+  editorMoveRightBtn.addEventListener('click', () => moveEditingPage(1));
+
+  editorDeleteBtn.addEventListener('click', async () => {
+    if (state.editPageId === null || state.editBusy) return;
+    const id = state.editPageId;
+    closeEditorModal();
+    await removePageById(id);
+    showToast('삭제됨');
   });
 
   editorCancelBtn.addEventListener('click', () => {
-    editorModal.classList.remove('show');
-    state.editSourceCanvas = null;
+    if (state.editBusy) return;
+    closeEditorModal();
   });
 
-  editorConfirmBtn.addEventListener('click', async () => {
-    if (!state.editSourceCanvas) return;
-    editorConfirmBtn.disabled = true;
-    editorConfirmBtn.textContent = '보정 중...';
+  async function applyEditor() {
+    if (!state.editSourceCanvas || state.editBusy) return;
+    state.editBusy = true;
+    const isExisting = state.editPageId !== null;
+    setBusyButton(editorConfirmBtn, true, isExisting ? '적용 중…' : '보정 중…');
     try {
       const src = state.editSourceCanvas;
-      const corners = state.editCorners;
-      editorModal.classList.remove('show');
-      state.editSourceCanvas = null;
-      await addScannedCanvas(src, corners, state.filterMode);
+      const corners = state.editHasRaw ? state.editCorners : defaultCornersForCanvas(src, 0);
+      const mode = state.editFilterMode;
+
+      if (!isExisting) {
+        closeEditorModal();
+        await addScannedCanvas(src, corners, mode);
+        return;
+      }
+
+      const page = state.pages.find((p) => p.id === state.editPageId);
+      if (!page) {
+        closeEditorModal();
+        return;
+      }
+
+      const single = await processSingleCanvasToBlob(src, corners, mode);
+      const updatedRecord = {
+        ...page,
+        blob: single.blob,
+        width: single.width,
+        height: single.height,
+        corners: state.editHasRaw ? corners.map((p) => ({ x: p.x, y: p.y })) : page.corners,
+        rotation: state.editHasRaw ? state.editRotation : 0,
+        mode,
+      };
+      await window.DocScanStore.updatePage(updatedRecord);
+
+      if (page.thumbUrl) URL.revokeObjectURL(page.thumbUrl);
+      const newThumbUrl = URL.createObjectURL(single.blob);
+      const idx = state.pages.findIndex((p) => p.id === page.id);
+      if (idx >= 0) {
+        state.pages[idx] = { ...updatedRecord, thumbUrl: newThumbUrl };
+      }
+      state.lastAddedIds.add(page.id);
+      closeEditorModal();
+      updateSaveUi(false);
+      showToast('수정 적용됨');
     } catch (err) {
-      showToast(`보정 오류: ${err.message}`);
+      showToast(`적용 오류: ${err.message}`);
     } finally {
-      editorConfirmBtn.disabled = false;
-      editorConfirmBtn.textContent = '페이지 추가';
+      state.editBusy = false;
+      setBusyButton(editorConfirmBtn, false, '', isExisting ? '적용' : '페이지 추가');
     }
-  });
+  }
+
+  editorConfirmBtn.addEventListener('click', applyEditor);
 
   // ===== 카메라 초기화 (iOS Safari + 홈 화면 PWA 대응) =====
   let activeStream = null;
@@ -741,7 +1090,6 @@
     await video.play();
     state.cameraReady = true;
     updateResPill();
-    // 지원 기기에서 연속 자동 초점 요청
     try {
       const track = stream.getVideoTracks && stream.getVideoTracks()[0];
       if (track && track.getCapabilities && track.applyConstraints) {
@@ -765,7 +1113,6 @@
       cameraFallback.classList.add('show');
       return;
     }
-    // iPhone 후면 카메라가 낼 수 있는 최대 영상 해상도부터 순차 요청 (4032x3024 -> 4K 3840x2160 -> FHD 1920x1080)
     const profiles = [
       { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
       { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
@@ -783,9 +1130,7 @@
         return;
       } catch (err) {
         lastErr = err;
-        if (err && (err.name === 'NotAllowedError' || err.name === 'NotFoundError')) {
-          break; // 권한 거부·카메라 없음은 재시도 불필요
-        }
+        if (err && (err.name === 'NotAllowedError' || err.name === 'NotFoundError')) break;
       }
     }
     const isStandalone = Boolean(window.navigator.standalone);
@@ -842,24 +1187,24 @@
     check();
   }
 
-  // ===== UI 이벤트 =====
+  // ===== UI 이벤트 (모든 버튼 즉시 피드백) =====
+  const MODE_LABELS = { original: '원본', document: '문서', color: '컬러', bw: '흑백' };
+
   document.querySelectorAll('[data-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.filterMode = btn.dataset.filter;
       document.querySelectorAll('[data-filter]').forEach((b) =>
         b.classList.toggle('active', b === btn)
       );
-      syncEditorFilterButtons();
+      showToast(`${MODE_LABELS[state.filterMode] || state.filterMode} 모드`);
     });
   });
 
   document.querySelectorAll('[data-editor-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.filterMode = btn.dataset.editorFilter;
-      document.querySelectorAll('[data-filter]').forEach((b) =>
-        b.classList.toggle('active', b.dataset.filter === state.filterMode)
-      );
+      state.editFilterMode = btn.dataset.editorFilter;
       syncEditorFilterButtons();
+      showToast(`${MODE_LABELS[state.editFilterMode] || state.editFilterMode} 적용 예정`);
     });
   });
 
@@ -875,6 +1220,7 @@
         ocrBtn.classList.remove('active');
         ocrBtn.textContent = 'OCR OFF';
       }
+      showToast(state.exportFormat === 'pdf' ? 'PDF 형식으로 저장' : 'JPG 이미지로 저장');
     });
   });
 
@@ -882,6 +1228,7 @@
     state.continuous = !state.continuous;
     continuousBtn.classList.toggle('active', state.continuous);
     continuousBtn.textContent = state.continuous ? '연속 ON' : '확인 후 추가';
+    showToast(state.continuous ? '연속 촬영 켜짐' : '촬영마다 영역 확인');
   });
 
   autoBtn.addEventListener('click', () => {
@@ -889,6 +1236,7 @@
     autoBtn.classList.toggle('active', state.autoCapture);
     autoBtn.textContent = state.autoCapture ? '자동 ON' : '자동 OFF';
     state.tracker.reset();
+    showToast(state.autoCapture ? '자동 촬영 켜짐' : '수동 버튼 촬영');
   });
 
   if (hqBtn) {
@@ -896,7 +1244,7 @@
       state.highQuality = !state.highQuality;
       hqBtn.classList.toggle('active', state.highQuality);
       hqBtn.textContent = state.highQuality ? '고화질' : '표준';
-      showToast(state.highQuality ? '고화질 모드 (최대 3600px · JPEG 94%)' : '표준 모드 (최대 2000px · 용량 절약)');
+      showToast(state.highQuality ? '고화질 (최대 3600px · JPEG 94%)' : '표준 (용량 절약)');
     });
   }
 
@@ -905,12 +1253,14 @@
     state.ocrEnabled = !state.ocrEnabled;
     ocrBtn.classList.toggle('active', state.ocrEnabled);
     ocrBtn.textContent = state.ocrEnabled ? 'OCR ON' : 'OCR OFF';
+    showToast(state.ocrEnabled ? '저장 시 한국어·영어 OCR 포함' : 'OCR 꺼짐');
   });
 
   splitBookBtn.addEventListener('click', () => {
     state.splitBook = !state.splitBook;
     splitBookBtn.classList.toggle('active', state.splitBook);
     splitBookBtn.textContent = state.splitBook ? '양면 ON' : '양면 OFF';
+    showToast(state.splitBook ? '책 양면 2쪽 자동 분할 켜짐' : '단면 촬영');
   });
 
   clearBtn.addEventListener('click', async () => {
@@ -919,8 +1269,8 @@
     state.pages = [];
     state.pendingShareFiles = null;
     readyShareBar.style.display = 'none';
-    updateSaveUi();
-    showToast('촬영 목록을 비웠습니다.');
+    updateSaveUi(false);
+    showToast('모두 비움');
   });
 
   shutterBtn.addEventListener('click', captureFromVideo);
@@ -964,7 +1314,7 @@
           if (state.continuous || files.length > 1) {
             await addScannedCanvas(c, corners, state.filterMode);
           } else {
-            openManualEditor(c, corners);
+            openNewCaptureEditor(c, corners);
           }
           resolve();
         };
@@ -978,21 +1328,40 @@
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // 테스트용 훅 (가짜 비디오 스트림 주입 검증용)
   window.__docscanTest = {
     attachStream,
     captureFromVideo,
     captureSharpestFrame,
+    openPageEditor,
+    applyEditor,
+    setEditorCorners: (corners) => {
+      state.editCorners = corners.map((p) => ({ x: p.x, y: p.y }));
+      state.editDragIndex = 0;
+      state.editDragPointer = { px: 90, py: 180 };
+      renderEditor();
+    },
     getState: () => ({
       cvReady: state.cvReady,
       cameraReady: state.cameraReady,
       pagesCount: state.pages.length,
+      pages: state.pages.map((p) => ({
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        size: p.blob ? p.blob.size : 0,
+        hasRaw: Boolean(p.rawBlob),
+        rotation: p.rotation || 0,
+        mode: p.mode,
+      })),
       exportFormat: state.exportFormat,
       filterMode: state.filterMode,
       highQuality: state.highQuality,
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
-      lastSharpness: state.lastSharpness,
+      editorOpen: editorModal.classList.contains('show'),
+      editPageId: state.editPageId,
+      editHasRaw: state.editHasRaw,
+      editRotation: state.editRotation,
     }),
   };
 

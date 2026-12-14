@@ -24,6 +24,55 @@ html, body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   height: 100%;
+  touch-action: manipulation;
+}
+
+button, .thumb-item {
+  touch-action: manipulation;
+  transition: transform 0.08s ease, filter 0.08s ease, background-color 0.08s ease, border-color 0.08s ease;
+}
+
+button:not(:disabled):active,
+.thumb-item:active {
+  transform: scale(0.93);
+  filter: brightness(1.22);
+}
+
+.spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -2px;
+  margin-right: 5px;
+  animation: docscanSpin 0.65s linear infinite;
+}
+
+@keyframes docscanSpin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes badgePop {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.24); }
+  100% { transform: scale(1); }
+}
+
+.badge-pop {
+  animation: badgePop 0.28s ease-out;
+}
+
+@keyframes thumbPop {
+  0% { transform: scale(0.68); opacity: 0.2; }
+  65% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.thumb-item.thumb-new {
+  animation: thumbPop 0.26s ease-out;
+  border-color: var(--accent);
 }
 
 .phone-body {
@@ -95,6 +144,7 @@ html, body {
 .stage {
   position: relative;
   flex: 1;
+  min-height: 0;
   background: #000;
   overflow: hidden;
   display: flex;
@@ -120,11 +170,11 @@ html, body {
 .flash {
   position: absolute;
   inset: 0;
-  border: 6px solid var(--accent);
-  background: rgba(255, 255, 255, 0.28);
+  border: 8px solid var(--accent);
+  background: rgba(255, 255, 255, 0.42);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.18s ease-out;
+  transition: opacity 0.16s ease-out;
 }
 
 .flash.active {
@@ -220,12 +270,13 @@ html, body {
 .thumb-item {
   position: relative;
   flex: 0 0 auto;
-  width: 46px;
-  height: 60px;
+  width: 48px;
+  height: 62px;
   border-radius: 6px;
   overflow: hidden;
-  border: 1px solid var(--border);
+  border: 1.5px solid var(--border);
   background: #000;
+  cursor: pointer;
 }
 
 .thumb-item img {
@@ -418,6 +469,7 @@ html, body {
 .editor-stage {
   position: relative;
   flex: 1;
+  min-height: 0;
   background: #000;
   overflow: hidden;
   touch-action: none;
@@ -427,4 +479,32 @@ html, body {
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.editor-toolbar {
+  padding: 10px 12px max(14px, env(safe-area-inset-bottom));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.editor-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mini-btn {
+  padding: 7px 11px;
+  font-size: 12px;
+}
+
+.danger-btn {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
 }

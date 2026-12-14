@@ -18,6 +18,7 @@
   <header class="topbar">
     <div class="brand">
       <span>docscan</span>
+      <span id="countBadge" class="status-pill ok" style="display:none;">0장</span>
       <span id="resPill" class="status-pill local-tag">온디바이스</span>
     </div>
     <div style="display:flex;gap:6px;align-items:center;">
@@ -99,23 +100,37 @@
     </div>
   </section>
 
-  <!-- 4꼭짓점 수동 미세조정 모달 -->
+  <!-- 4꼭짓점 영역 재수정 / 회전 / 보정 / 순서변경 / 삭제 모달 -->
   <div id="editorModal" class="modal" role="dialog" aria-modal="true">
     <header class="topbar">
-      <button id="editorCancelBtn" class="btn" type="button">다시 촬영</button>
-      <div class="segmented" id="editorFilterGroup">
-        <button type="button" data-editor-filter="original">원본</button>
-        <button type="button" data-editor-filter="document" class="active">문서</button>
-        <button type="button" data-editor-filter="color">컬러</button>
-        <button type="button" data-editor-filter="bw">흑백</button>
-      </div>
-      <button id="editorConfirmBtn" class="btn primary" type="button">페이지 추가</button>
+      <button id="editorCancelBtn" class="btn" type="button">취소</button>
+      <span id="editorTitle" style="font-size:14px;font-weight:700;">영역 편집</span>
+      <button id="editorConfirmBtn" class="btn primary" type="button">적용</button>
     </header>
+    <div id="editorNotice" class="page-error-banner" style="display:none;"></div>
     <div class="editor-stage">
       <canvas id="editorCanvas"></canvas>
     </div>
-    <div style="padding:10px 12px max(12px, env(safe-area-inset-bottom));text-align:center;font-size:12px;color:var(--muted);background:var(--panel);border-top:1px solid var(--border);">
-      초록색 꼭짓점을 드래그해 문서 테두리를 미세 조정할 수 있습니다.
+    <div class="editor-toolbar">
+      <div class="mode-row" style="justify-content:center;">
+        <div class="segmented" id="editorFilterGroup">
+          <button type="button" data-editor-filter="original">원본</button>
+          <button type="button" data-editor-filter="document" class="active">문서</button>
+          <button type="button" data-editor-filter="color">컬러</button>
+          <button type="button" data-editor-filter="bw">흑백</button>
+        </div>
+      </div>
+      <div class="editor-actions-row">
+        <button id="editorRotateBtn" class="btn mini-btn" type="button">90° 회전</button>
+        <div id="editorReorderGroup" style="display:none;gap:6px;">
+          <button id="editorMoveLeftBtn" class="btn mini-btn" type="button">◀ 앞</button>
+          <button id="editorMoveRightBtn" class="btn mini-btn" type="button">뒤 ▶</button>
+        </div>
+        <button id="editorDeleteBtn" class="btn mini-btn danger-btn" style="display:none;" type="button">삭제</button>
+      </div>
+      <div id="editorHint" style="text-align:center;font-size:11px;color:var(--muted);">
+        초록색 모서리를 드래그하면 돋보기로 확대되어 정확히 맞출 수 있습니다.
+      </div>
     </div>
   </div>
 
