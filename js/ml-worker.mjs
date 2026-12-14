@@ -6,6 +6,11 @@ import { createDetector } from './ml-infer.mjs';
 
 let detector = null;
 
+self.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev && ev.reason;
+  self.postMessage({ type: 'error', message: String((reason && reason.message) || reason || '워커 비동기 오류') });
+});
+
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
   try {

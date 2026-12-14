@@ -571,21 +571,32 @@
     failed: false,
     busy: false,
     reqId: 0,
-    pending: null, // { id, region }
+    pending: null, // { id, region, scale }
+    sentAt: 0,
+    timeouts: 0,
     lastMs: 0,
     loadMs: 0,
   };
 
   function updateEngineStatus() {
+    const phaseLabel =
+      state.trackerState === 'locked'
+        ? '잠금됨'
+        : state.trackerState === 'tracking'
+          ? '추적 중'
+          : '준비됨';
+    const isTracking = state.trackerState === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = '준비됨 · v7 ML';
-      cvStatus.classList.add('ok');
+      cvStatus.textContent = `${phaseLabel} · v7 ML`;
+      cvStatus.classList.toggle('tracking-pill', isTracking);
+      cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
       cvStatus.textContent = state.cvReady ? '모델 받는 중 · v7' : '로딩...';
-      cvStatus.classList.toggle('ok', false);
+      cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = '준비됨 · v7 기본';
-      cvStatus.classList.add('ok');
+      cvStatus.textContent = `${phaseLabel} · v7 기본`;
+      cvStatus.classList.toggle('tracking-pill', isTracking);
+      cvStatus.classList.toggle('ok', !isTracking);
     }
     updateDiagOverlay();
   }
@@ -683,10 +694,14 @@
     }
     const loadTimeout = setTimeout(() => {
       if (!ml.ready) markMlFailed('모델 준비 시간 초과');
-    }, 30000);
+    }, 8000);
     ml.worker.onerror = (ev) => {
       clearTimeout(loadTimeout);
       markMlFailed((ev && ev.message) || '워커 오류');
+    };
+    ml.worker.onmessageerror = () => {
+      clearTimeout(loadTimeout);
+      markMlFailed('워커 메시지 오류');
     };
     ml.worker.onmessage = (ev) => {
       const msg = ev.data || {};
@@ -694,6 +709,7 @@
         clearTimeout(loadTimeout);
         ml.ready = true;
         ml.loadMs = msg.ms;
+        ml.timeouts = 0;
         try { localStorage.setItem('docscan-ml-ready', '1'); } catch (_) {}
         updateEngineStatus();
         if (state.cameraReady && state.trackerState === 'searching') {
@@ -701,11 +717,12 @@
         }
       } else if (msg.type === 'result') {
         if (!ml.pending || ml.pending.id !== msg.id) return;
-        const region = ml.pending.region;
+        const pendingInfo = ml.pending;
         ml.pending = null;
         ml.busy = false;
+        ml.timeouts = 0;
         ml.lastMs = msg.ms;
-        handleMlResult(msg, region);
+        handleMlResult(msg, pendingInfo);
       } else if (msg.type === 'error') {
         clearTimeout(loadTimeout);
         if (!ml.ready) markMlFailed(msg.message);
@@ -843,11 +860,14 @@
     // 한 번만 잡힌 사각형은 보여 주지 않는다 (엉뚱한 사각형 깜빡임 방지)
     const show = info.reason !== 'clipped' && tracked.corners && (isLocked || tracker.seenCount >= 2);
 
+    const nextTrackerState = show ? (isLocked ? 'locked' : 'tracking') : 'searching';
+    const phaseChanged = state.trackerState !== nextTrackerState;
     state.targetCorners = show ? tracked.corners.map((p) => ({ x: p.x, y: p.y })) : null;
     state.isLocked = Boolean(show && isLocked);
     state.stableRatio = show ? tracked.stableRatio : 0;
-    state.trackerState = show ? (isLocked ? 'locked' : 'tracking') : 'searching';
+    state.trackerState = nextTrackerState;
     state.lastClipped = clipped;
+    if (phaseChanged) updateEngineStatus();
 
     if (!isLocked || !fullCorners) changedPageSince = null;
     if (!show) {
@@ -918,17 +938,10 @@
 
   const paperCanvas = document.createElement('canvas');
   const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
-  // 보이는 영역을 640px로 줄여 그린 뒤, 고전 종이 점수(내부 320px) + 저대비·겹친 묶음 상·좌변 보정을 수행한다.
-  function scoreAndRefineMlOnRegion(region, local, prob, clippedCorners) {
+  // 추론 입력 시점에 이미 640px로 한 번만 축소해 둔 paperCanvas를 그대로 재사용한다 (video 이중 복사 및 시간차 제거).
+  function scoreAndRefineMlOnStage(pendingInfo, local, prob, clippedCorners) {
     const t0 = performance.now();
-    const scale = Math.min(1, 640 / Math.max(region.srcW, region.srcH));
-    const w = Math.max(1, Math.round(region.srcW * scale));
-    const h = Math.max(1, Math.round(region.srcH * scale));
-    if (paperCanvas.width !== w || paperCanvas.height !== h) {
-      paperCanvas.width = w;
-      paperCanvas.height = h;
-    }
-    paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    const { region, scale } = pendingInfo;
     const m = cv.imread(paperCanvas);
     try {
       const scaledLocal = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
@@ -949,8 +962,9 @@
     }
   }
 
-  function handleMlResult(msg, region) {
+  function handleMlResult(msg, pendingInfo) {
     if (!state.cameraReady || editorModal.classList.contains('show')) return;
+    const { region } = pendingInfo;
     recordDetectTick();
     let fullCorners = null;
     let gate = { ok: false, reason: 'shape', clippedCorners: 0 };
@@ -960,7 +974,7 @@
       gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
       if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
         // 앙상블: 종이·모니터 구분 게이트 + 겹친 용지 맨 위 문서 보정
-        const paper = scoreAndRefineMlOnRegion(region, local, msg.prob, gate.clippedCorners);
+        const paper = scoreAndRefineMlOnStage(pendingInfo, local, msg.prob, gate.clippedCorners);
         state.lastPaperScore = paper.score;
         state.lastLowContrast = Boolean(paper.lowContrast);
         local = paper.local;
@@ -977,12 +991,34 @@
   }
 
   function runMlStep(region) {
-    if (ml.busy) return;
-    mlCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, ML_INPUT, ML_INPUT);
+    const now = performance.now();
+    if (ml.busy) {
+      if (ml.sentAt && now - ml.sentAt > 2500) {
+        ml.busy = false;
+        ml.pending = null;
+        ml.timeouts += 1;
+        if (ml.timeouts >= 2) {
+          markMlFailed('추론 응답 지연');
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    const scale = Math.min(1, 640 / Math.max(region.srcW, region.srcH));
+    const w = Math.max(1, Math.round(region.srcW * scale));
+    const h = Math.max(1, Math.round(region.srcH * scale));
+    if (paperCanvas.width !== w || paperCanvas.height !== h) {
+      paperCanvas.width = w;
+      paperCanvas.height = h;
+    }
+    paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    mlCtx.drawImage(paperCanvas, 0, 0, w, h, 0, 0, ML_INPUT, ML_INPUT);
     const img = mlCtx.getImageData(0, 0, ML_INPUT, ML_INPUT);
     ml.reqId += 1;
     ml.busy = true;
-    ml.pending = { id: ml.reqId, region: { ...region } };
+    ml.sentAt = now;
+    ml.pending = { id: ml.reqId, region: { ...region }, scale };
     ml.worker.postMessage({ type: 'infer', id: ml.reqId, pixels: img.data.buffer }, [img.data.buffer]);
   }
 
@@ -1051,6 +1087,9 @@
     }, 66);
   }
 
+  const burstProbeCanvas = document.createElement('canvas');
+  const burstProbeCtx = burstProbeCanvas.getContext('2d', { willReadFrequently: true });
+
   async function captureSharpestFrame(corners, sampleCount, intervalMs) {
     const count = sampleCount || 4;
     const gap = intervalMs || 55;
@@ -1067,16 +1106,32 @@
 
       let score = 0;
       if (state.cvReady && typeof cv !== 'undefined') {
-        const m = cv.imread(c);
+        const sc = Math.min(1, 640 / Math.max(c.width, c.height));
+        const sw = Math.max(1, Math.round(c.width * sc));
+        const sh = Math.max(1, Math.round(c.height * sc));
+        if (burstProbeCanvas.width !== sw || burstProbeCanvas.height !== sh) {
+          burstProbeCanvas.width = sw;
+          burstProbeCanvas.height = sh;
+        }
+        burstProbeCtx.drawImage(c, 0, 0, sw, sh);
+        const m = cv.imread(burstProbeCanvas);
         try {
-          score = window.DocScanEngine.computeSharpnessScore(cv, m, corners);
+          const scaledCorners = corners ? corners.map((p) => ({ x: p.x * sc, y: p.y * sc })) : null;
+          score = window.DocScanEngine.computeSharpnessScore(cv, m, scaledCorners);
         } finally {
           m.delete();
         }
       }
       if (!bestCanvas || score > bestScore) {
+        if (bestCanvas) {
+          bestCanvas.width = 0;
+          bestCanvas.height = 0;
+        }
         bestCanvas = c;
         bestScore = score;
+      } else {
+        c.width = 0;
+        c.height = 0;
       }
     }
     return { canvas: bestCanvas, score: bestScore };
@@ -1113,6 +1168,8 @@
 
       if (state.continuous) {
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
+        fullCanvas.width = 0;
+        fullCanvas.height = 0;
       } else {
         openNewCaptureEditor(fullCanvas, corners);
       }
@@ -1586,10 +1643,13 @@
       detectTimer = null;
     }
     stopOverlayRenderLoop();
+    ml.busy = false;
+    ml.pending = null;
     state.targetCorners = null;
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
+    updateEngineStatus();
     capturedPage = null;
     missingPageSince = null;
     changedPageSince = null;
@@ -1646,12 +1706,20 @@
       cameraFallback.classList.add('show');
       return;
     }
-    const profiles = [
-      { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
-      { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
-      { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-      { facingMode: { ideal: 'environment' } },
-    ];
+    const profiles = state.highQuality
+      ? [
+          { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
+          { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+          { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } },
+          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          { facingMode: { ideal: 'environment' } },
+        ]
+      : [
+          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+          { facingMode: { ideal: 'environment' } },
+        ];
     let lastErr = null;
     for (const videoConstraint of profiles) {
       try {
@@ -1780,11 +1848,22 @@
   });
 
   if (hqBtn) {
-    hqBtn.addEventListener('click', () => {
+    hqBtn.addEventListener('click', async () => {
       state.highQuality = !state.highQuality;
       hqBtn.classList.toggle('active', state.highQuality);
       hqBtn.textContent = state.highQuality ? '고화질' : '표준';
-      showToast(state.highQuality ? '고화질 (최대 3600px · JPEG 94%)' : '표준 (용량 절약)');
+      try {
+        const track = activeStream && activeStream.getVideoTracks && activeStream.getVideoTracks()[0];
+        if (track && track.applyConstraints) {
+          await track.applyConstraints(
+            state.highQuality
+              ? { width: { ideal: 4032 }, height: { ideal: 3024 } }
+              : { width: { ideal: 1920 }, height: { ideal: 1440 } }
+          );
+          updateResPill();
+        }
+      } catch (_) {}
+      showToast(state.highQuality ? '고화질 (4K 우선 · 최대 3600px)' : '표준 (저전력 FHD · 용량 절약)');
     });
   }
 
