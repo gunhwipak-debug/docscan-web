@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docscan-standalone-v6';
+const CACHE_NAME = 'docscan-standalone-v7';
 const CORE_SHELL = [
   './',
   './index.html',

@@ -6,6 +6,7 @@
   const overlayCtx = overlay.getContext('2d');
   const flashEl = document.getElementById('flash');
   const hintBanner = document.getElementById('hintBanner');
+  const diagOverlay = document.getElementById('diagOverlay');
   const toastEl = document.getElementById('toast');
   const cvStatus = document.getElementById('cvStatus');
   const countBadge = document.getElementById('countBadge');
@@ -577,15 +578,82 @@
 
   function updateEngineStatus() {
     if (ml.ready) {
-      cvStatus.textContent = '준비됨 · v6 ML';
+      cvStatus.textContent = '준비됨 · v7 ML';
       cvStatus.classList.add('ok');
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v6' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v7' : '로딩...';
       cvStatus.classList.toggle('ok', false);
     } else if (state.cvReady) {
-      cvStatus.textContent = '준비됨 · v6 기본';
+      cvStatus.textContent = '준비됨 · v7 기본';
       cvStatus.classList.add('ok');
     }
+    updateDiagOverlay();
+  }
+
+  let diagEnabled = false;
+  let diagTapTimes = [];
+  const detectStepTimes = [];
+  let lastPostMs = 0;
+
+  function recordDetectTick() {
+    const now = performance.now();
+    detectStepTimes.push(now);
+    while (detectStepTimes.length > 12) detectStepTimes.shift();
+  }
+
+  function getDetectFps() {
+    if (detectStepTimes.length < 2) return 0;
+    const span = detectStepTimes[detectStepTimes.length - 1] - detectStepTimes[0];
+    return span > 0 ? ((detectStepTimes.length - 1) * 1000) / span : 0;
+  }
+
+  function updateDiagOverlay() {
+    if (!diagOverlay || !diagEnabled) return;
+    const mode = ml.ready
+      ? 'ML'
+      : ml.failed
+        ? `기본(${window.__docscanMlError || 'err'})`
+        : '로딩';
+    const msTxt = ml.ready
+      ? `${Math.round(ml.lastMs)}+${Math.round(lastPostMs)}ms`
+      : '-';
+    const pTxt = ml.ready ? `P=${(state.lastMlProb || 0).toFixed(2)}` : '';
+    const sVal = typeof state.lastPaperScore === 'number' ? state.lastPaperScore.toFixed(2) : '-';
+    const gateTxt = ml.ready
+      ? state.lastLowContrast
+        ? `S=${sVal}(LC)`
+        : state.lastGateReason
+          ? `${state.lastGateReason}(${sVal})`
+          : `S=${sVal}`
+      : state.trackerState;
+    const resTxt = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '-';
+    const fpsTxt = `${getDetectFps().toFixed(1)}fps`;
+    const tr = activeTracker();
+    const lockTxt = state.isLocked ? '잠금' : `${tr.stableCount}/${tr.stableFramesRequired}`;
+    diagOverlay.textContent = [mode, msTxt, pTxt, gateTxt, fpsTxt, resTxt, lockTxt].filter(Boolean).join(' · ');
+  }
+
+  function toggleDiagOverlay(force) {
+    diagEnabled = typeof force === 'boolean' ? force : !diagEnabled;
+    if (diagOverlay) {
+      diagOverlay.style.display = diagEnabled ? 'block' : 'none';
+    }
+    if (diagEnabled) updateDiagOverlay();
+    showToast(diagEnabled ? '진단 표시 켜짐' : '진단 표시 꺼짐');
+    return diagEnabled;
+  }
+
+  if (cvStatus) {
+    cvStatus.style.cursor = 'pointer';
+    cvStatus.addEventListener('click', () => {
+      const now = performance.now();
+      diagTapTimes = diagTapTimes.filter((t) => now - t < 1200);
+      diagTapTimes.push(now);
+      if (diagTapTimes.length >= 3) {
+        diagTapTimes = [];
+        toggleDiagOverlay();
+      }
+    });
   }
 
   function markMlFailed(reason) {
@@ -850,9 +918,10 @@
 
   const paperCanvas = document.createElement('canvas');
   const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
-  // 보이는 영역을 320px로 줄여 그린 뒤, region 좌표(local)의 사각형을 고전 점수기로 채점한다.
-  function scorePaperOnRegion(region, local, prob, clippedCorners) {
-    const scale = Math.min(1, 320 / Math.max(region.srcW, region.srcH));
+  // 보이는 영역을 640px로 줄여 그린 뒤, 고전 종이 점수(내부 320px) + 저대비·겹친 묶음 상·좌변 보정을 수행한다.
+  function scoreAndRefineMlOnRegion(region, local, prob, clippedCorners) {
+    const t0 = performance.now();
+    const scale = Math.min(1, 640 / Math.max(region.srcW, region.srcH));
     const w = Math.max(1, Math.round(region.srcW * scale));
     const h = Math.max(1, Math.round(region.srcH * scale));
     if (paperCanvas.width !== w || paperCanvas.height !== h) {
@@ -862,9 +931,19 @@
     paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
     const m = cv.imread(paperCanvas);
     try {
-      return window.DocScanEngine.scoreMlPaperOnMat(
-        cv, m, local.map((p) => ({ x: p.x * scale, y: p.y * scale })), prob, clippedCorners
-      );
+      const scaledLocal = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+      const paper = window.DocScanEngine.scoreMlPaperOnMat(cv, m, scaledLocal, prob, clippedCorners);
+      let outLocal = local;
+      const accepted = paper.score >= window.DocScanEngine.ML_PAPER_MIN || paper.lowContrast;
+      if (accepted && (paper.lowContrast || paper.score < 0.80) && window.DocScanEngine.refineMlTopSheet) {
+        const refinedScaled = window.DocScanEngine.refineMlTopSheet(cv, m, scaledLocal);
+        const candLocal = refinedScaled.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+        if (window.DocScanEngine.analyzeMlQuad(candLocal, region.srcW, region.srcH, prob).ok) {
+          outLocal = candLocal;
+        }
+      }
+      lastPostMs = performance.now() - t0;
+      return { score: paper.score, lowContrast: paper.lowContrast, local: outLocal };
     } finally {
       m.delete();
     }
@@ -872,15 +951,19 @@
 
   function handleMlResult(msg, region) {
     if (!state.cameraReady || editorModal.classList.contains('show')) return;
+    recordDetectTick();
     let fullCorners = null;
     let gate = { ok: false, reason: 'shape', clippedCorners: 0 };
+    state.lastLowContrast = false;
     if (msg.coords && msg.coords.length === 8) {
-      const local = [0, 1, 2, 3].map((i) => ({ x: msg.coords[i * 2] * region.srcW, y: msg.coords[i * 2 + 1] * region.srcH }));
+      let local = [0, 1, 2, 3].map((i) => ({ x: msg.coords[i * 2] * region.srcW, y: msg.coords[i * 2 + 1] * region.srcH }));
       gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
       if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
-        // 앙상블: 고전 종이 점수로 다시 확인 (모니터 화면 차단)
-        const paper = scorePaperOnRegion(region, local, msg.prob, gate.clippedCorners);
+        // 앙상블: 종이·모니터 구분 게이트 + 겹친 용지 맨 위 문서 보정
+        const paper = scoreAndRefineMlOnRegion(region, local, msg.prob, gate.clippedCorners);
         state.lastPaperScore = paper.score;
+        state.lastLowContrast = Boolean(paper.lowContrast);
+        local = paper.local;
         if (paper.score < window.DocScanEngine.ML_PAPER_MIN && !paper.lowContrast) {
           gate = { ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper', clippedCorners: gate.clippedCorners };
         }
@@ -890,6 +973,7 @@
     state.lastMlProb = msg.prob;
     state.lastGateReason = gate.reason;
     applyDetection(state.mlTracker, fullCorners, region, gate);
+    updateDiagOverlay();
   }
 
   function runMlStep(region) {
@@ -934,6 +1018,8 @@
         }
       }
       applyDetection(state.tracker, fullCorners, region, { clippedCorners, reason: null });
+      recordDetectTick();
+      updateDiagOverlay();
     } finally {
       if (srcMat) srcMat.delete();
     }
@@ -1788,6 +1874,7 @@
     captureSharpestFrame,
     openPageEditor,
     applyEditor,
+    toggleDiagOverlay,
     setEditorCorners: (corners) => {
       state.editCorners = corners.map((p) => ({ x: p.x, y: p.y }));
       state.editDragIndex = 0;
@@ -1822,7 +1909,11 @@
       mlLastProb: state.lastMlProb,
       lastClipped: state.lastClipped,
       lastPaperScore: state.lastPaperScore,
+      lastLowContrast: Boolean(state.lastLowContrast),
       lastGateReason: state.lastGateReason,
+      diagEnabled,
+      diagText: diagOverlay ? diagOverlay.textContent : '',
+      detectFps: Number(getDetectFps().toFixed(2)),
       targetCorners: state.targetCorners,
       visibleRegion: getVisibleVideoRegion(),
       editorOpen: editorModal.classList.contains('show'),

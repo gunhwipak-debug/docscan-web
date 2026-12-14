@@ -217,6 +217,30 @@ button:not(:disabled):active,
   font-weight: 600;
 }
 
+.diag-overlay {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(13, 17, 23, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  line-height: 1.35;
+  pointer-events: none;
+  z-index: 14;
+  max-width: calc(100% - 16px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage.has-thumbs .diag-overlay {
+  bottom: 84px;
+}
+
 .toast {
   position: absolute;
   bottom: 12px;

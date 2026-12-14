@@ -676,60 +676,452 @@
     }
   }
 
-  // 저대비 예외는 종이와 주변이 모두 밝고 중성적인 경우에만 적용한다.
-  // 예측 변에서 떨어진 쌍을 비교해 모델의 좌표 오차를 흡수하고, 검은 베젤은 제외한다.
+  // v7 저대비·복합 배경 예외: 흰 책상·겹친 흰 용지(실내 조명 150~220, 인쇄면보다 책상이 더 밝은 경우 포함)와
+  // 책상 모서리 밖 어두운 바닥 돌출(1~2변 고대비 + 2변 이상 밝은 무채색 배경)을 허용하되,
+  // 마주보는 모니터 베젤·툴바 띠, 다면 밀착 검은 베젤, 유색/녹색 화면 오탐은 차단한다.
   function scoreMlPaperOnMat(cv, srcMat, quad, prob, clippedCorners) {
     const score = scoreQuadOnMat(cv, srcMat, quad);
-    if (score >= ML_PAPER_MIN || prob < 0.95 || clippedCorners > 0) return { score, lowContrast: false };
-
-    const w = srcMat.cols;
-    const h = srcMat.rows;
-    const channels = srcMat.channels();
-    const data = srcMat.data;
-    const inset = Math.min(w, h) * 0.05;
-    const levels = [];
-    const center = quad.reduce((p, q) => ({ x: p.x + q.x / 4, y: p.y + q.y / 4 }), { x: 0, y: 0 });
-    const lightness = (x, y) => {
-      if (x < 0 || y < 0 || x >= w || y >= h) return -1;
-      const i = (y * w + x) * channels;
-      if (channels < 3) return data[i];
-      const low = Math.min(data[i], data[i + 1], data[i + 2]);
-      const high = Math.max(data[i], data[i + 1], data[i + 2]);
-      return high - low <= 24 ? low : -1;
-    };
-    for (let i = 0; i < 4; i += 1) {
-      const a = quad[i];
-      const b = quad[(i + 1) % 4];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const len = Math.hypot(dx, dy);
-      const direction = dx * (center.y - a.y) - dy * (center.x - a.x) > 0 ? 1 : -1;
-      const nx = (-dy / len) * inset * direction;
-      const ny = (dx / len) * inset * direction;
-      const gains = [];
-      const bezelHits = [0, 0, 0, 0];
-      for (let j = 1; j <= 9; j += 1) {
-        const t = j / 10;
-        const x = a.x + dx * t;
-        const y = a.y + dy * t;
-        const inside = lightness(Math.round(x + nx), Math.round(y + ny));
-        const outside = lightness(Math.round(x - nx), Math.round(y - ny));
-        if (inside >= 195 && outside >= 195 && Math.abs(inside - outside) <= 28) gains.push(inside - outside);
-        bezelHits.forEach((_, k) => {
-          const offset = (k + 1) * 0.17;
-          const bx = Math.round(x - nx * offset);
-          const by = Math.round(y - ny * offset);
-          if (bx < 0 || bx >= w || by < 0 || by >= h) return;
-          const p = (by * w + bx) * channels;
-          const max = channels >= 3 ? Math.max(data[p], data[p + 1], data[p + 2]) : data[p];
-          if (max < 135) bezelHits[k] += 1;
-        });
-      }
-      if (gains.length < 6 || bezelHits.some((hits) => hits >= 6)) return { score, lowContrast: false };
-      gains.sort((a, b) => a - b);
-      levels.push(gains[Math.floor(gains.length / 2)]);
+    if (score >= ML_PAPER_MIN || prob < 0.95 || clippedCorners > 0) {
+      return { score, lowContrast: false };
     }
-    return { score, lowContrast: levels.filter((v) => v >= 4).length >= 2 && levels.every((v) => v >= -4) };
+
+    const maxDim = 320;
+    const origW = srcMat.cols;
+    const origH = srcMat.rows;
+    const scale = Math.min(1, maxDim / Math.max(origW, origH));
+    const w = Math.max(1, Math.round(origW * scale));
+    const h = Math.max(1, Math.round(origH * scale));
+    const small = new cv.Mat();
+    try {
+      if (scale < 1) cv.resize(srcMat, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+      else srcMat.copyTo(small);
+      const ch = small.channels();
+      const d = small.data;
+      const q = quad.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+
+      const wTop = dist(q[0], q[1]);
+      const wBot = dist(q[3], q[2]);
+      const hLeft = dist(q[0], q[3]);
+      const hRight = dist(q[1], q[2]);
+      const whRatio = ((wTop + wBot) * 0.5) / Math.max(1, (hLeft + hRight) * 0.5);
+
+      const [tl, tr, br, bl] = q;
+      const lums = [];
+      const chrs = [];
+      for (let gy = 0; gy < 5; gy += 1) {
+        const v = 0.14 + gy * 0.18;
+        for (let gx = 0; gx < 5; gx += 1) {
+          const u = 0.14 + gx * 0.18;
+          const sx = Math.max(0, Math.min(w - 1, Math.round((tl.x * (1 - u) + tr.x * u) * (1 - v) + (bl.x * (1 - u) + br.x * u) * v)));
+          const sy = Math.max(0, Math.min(h - 1, Math.round((tl.y * (1 - u) + tr.y * u) * (1 - v) + (bl.y * (1 - u) + br.y * u) * v)));
+          const p = (sy * w + sx) * ch;
+          const r = d[p];
+          const g = ch >= 3 ? d[p + 1] : r;
+          const b = ch >= 3 ? d[p + 2] : r;
+          lums.push(0.299 * r + 0.587 * g + 0.114 * b);
+          chrs.push(Math.max(r, g, b) - Math.min(r, g, b));
+        }
+      }
+      lums.sort((a, b) => a - b);
+      chrs.sort((a, b) => a - b);
+      if (lums[18] < 155 || chrs[12] > 18) {
+        return { score, lowContrast: false };
+      }
+
+      const center = q.reduce((a, b) => ({ x: a.x + b.x / 4, y: a.y + b.y / 4 }), { x: 0, y: 0 });
+      const inset = Math.max(5, Math.min(w, h) * 0.055);
+      const immediateBezelMax = Math.max(5, Math.min(w, h) * 0.035);
+      const wideBezelMax = Math.max(20, Math.max(w, h) * 0.24);
+
+      let whiteSides = 0;
+      let validSides = 0;
+      let immediateDarkSides = 0;
+      const wideDarkBand = [false, false, false, false];
+
+      for (let s = 0; s < 4; s += 1) {
+        const a = q[s];
+        const b = q[(s + 1) % 4];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 10) return { score, lowContrast: false };
+        const dir = dx * (center.y - a.y) - dy * (center.x - a.x) > 0 ? 1 : -1;
+        const nx = (-dy / len) * dir;
+        const ny = (dx / len) * dir;
+
+        let validOut = 0;
+        let lightNeutralPairs = 0;
+        let contrastPairs = 0;
+        for (let j = 1; j <= 9; j += 1) {
+          const x = a.x + dx * (j / 10);
+          const y = a.y + dy * (j / 10);
+          let bestInLum = -1;
+          let bestInChr = 999;
+          for (const fIn of [0.45, 0.95]) {
+            const ix = Math.round(x + nx * inset * fIn);
+            const iy = Math.round(y + ny * inset * fIn);
+            if (ix >= 0 && ix < w && iy >= 0 && iy < h) {
+              const pi = (iy * w + ix) * ch;
+              const r = d[pi];
+              const g = ch >= 3 ? d[pi + 1] : r;
+              const blc = ch >= 3 ? d[pi + 2] : r;
+              const lum = 0.299 * r + 0.587 * g + 0.114 * blc;
+              if (lum > bestInLum) {
+                bestInLum = lum;
+                bestInChr = Math.max(r, g, blc) - Math.min(r, g, blc);
+              }
+            }
+          }
+          const ox = Math.round(x - nx * inset);
+          const oy = Math.round(y - ny * inset);
+          if (ox >= 0 && ox < w && oy >= 0 && oy < h && bestInLum >= 0) {
+            validOut += 1;
+            const po = (oy * w + ox) * ch;
+            const r = d[po];
+            const g = ch >= 3 ? d[po + 1] : r;
+            const blc = ch >= 3 ? d[po + 2] : r;
+            const outLum = 0.299 * r + 0.587 * g + 0.114 * blc;
+            const outChr = Math.max(r, g, blc) - Math.min(r, g, blc);
+            if (bestInLum - outLum >= 16) contrastPairs += 1;
+            if (
+              bestInLum >= 148 &&
+              outLum >= 145 &&
+              bestInChr <= 28 &&
+              outChr <= 30 &&
+              bestInLum - outLum >= -36 &&
+              bestInLum - outLum <= 32
+            ) {
+              lightNeutralPairs += 1;
+            }
+          }
+        }
+
+        let immDark = false;
+        for (const frac of [0.5, 1.0]) {
+          const distOut = immediateBezelMax * frac;
+          let vb = 0;
+          let db = 0;
+          for (let j = 1; j <= 9; j += 1) {
+            const bx = Math.round(a.x + dx * (j / 10) - nx * distOut);
+            const by = Math.round(a.y + dy * (j / 10) - ny * distOut);
+            if (bx >= 0 && bx < w && by >= 0 && by < h) {
+              vb += 1;
+              const pb = (by * w + bx) * ch;
+              const mx = ch >= 3 ? Math.max(d[pb], d[pb + 1], d[pb + 2]) : d[pb];
+              if (mx < 115) db += 1;
+            }
+          }
+          if (vb >= 6 && db / vb >= 0.65) {
+            immDark = true;
+            break;
+          }
+        }
+        if (immDark) immediateDarkSides += 1;
+
+        for (let step = 1; step <= 12; step += 1) {
+          const distOut = (step / 12) * wideBezelMax;
+          let vb = 0;
+          let db = 0;
+          for (let j = 1; j <= 9; j += 1) {
+            const bx = Math.round(a.x + dx * (j / 10) - nx * distOut);
+            const by = Math.round(a.y + dy * (j / 10) - ny * distOut);
+            if (bx >= 0 && bx < w && by >= 0 && by < h) {
+              vb += 1;
+              const pb = (by * w + bx) * ch;
+              const mx = ch >= 3 ? Math.max(d[pb], d[pb + 1], d[pb + 2]) : d[pb];
+              if (mx < 95) db += 1;
+            }
+          }
+          if (vb >= 6 && db / vb >= 0.65) {
+            wideDarkBand[s] = true;
+            break;
+          }
+        }
+
+        if (validOut >= 6 && lightNeutralPairs >= 6 && !immDark) {
+          whiteSides += 1;
+          validSides += 1;
+        } else if (validOut >= 6 && lightNeutralPairs + contrastPairs >= 7) {
+          validSides += 1;
+        }
+      }
+
+      const oppositeWideDark = (wideDarkBand[0] && wideDarkBand[2]) || (wideDarkBand[1] && wideDarkBand[3]);
+      if (oppositeWideDark || immediateDarkSides >= 2 || (w < h && whRatio >= 0.92 && score < 0)) {
+        return { score, lowContrast: false };
+      }
+      return { score, lowContrast: whiteSides >= 2 && validSides >= 3 };
+    } finally {
+      small.delete();
+    }
+  }
+
+  /**
+   * v7 겹친 서류 묶음 맨 위 문서 보정:
+   * 종이 게이트를 통과한 저대비·겹친 묶음 사각형에서 상단 모서리가 뒤쪽 돌출 용지나 흰 책상 경계로
+   * 들뜬 경우에만 640px Canny 직선 및 내부 흰 여백 조건으로 맨 위 흰 문서의 상·좌변을 맞춘다.
+   */
+  function refineMlTopSheet(cv, srcMat, rawCorners) {
+    if (!rawCorners || rawCorners.length !== 4) return rawCorners;
+    // 단일 용지(대칭 사각형)는 상·하·좌·우 비대칭이 없으므로 그대로 유지해 문서 상단 배너 잘림을 막는다.
+    const wTopRaw = dist(rawCorners[0], rawCorners[1]);
+    const wBotRaw = dist(rawCorners[3], rawCorners[2]);
+    const hLeftRaw = dist(rawCorners[0], rawCorners[3]);
+    const hRightRaw = dist(rawCorners[1], rawCorners[2]);
+    const topAng = Math.atan2(rawCorners[1].y - rawCorners[0].y, rawCorners[1].x - rawCorners[0].x);
+    const botAng = Math.atan2(rawCorners[2].y - rawCorners[3].y, rawCorners[2].x - rawCorners[3].x);
+    const rawAngTB = Math.abs(Math.atan2(Math.sin(topAng - botAng), Math.cos(topAng - botAng)));
+    if (
+      wTopRaw <= wBotRaw * 1.045 &&
+      Math.abs(hLeftRaw - hRightRaw) <= Math.max(hLeftRaw, hRightRaw) * 0.048 &&
+      rawAngTB < 0.048
+    ) {
+      return rawCorners;
+    }
+
+    const maxDim = 640;
+    const origW = srcMat.cols;
+    const origH = srcMat.rows;
+    const scale = Math.min(1, maxDim / Math.max(origW, origH));
+    const w = Math.max(1, Math.round(origW * scale));
+    const h = Math.max(1, Math.round(origH * scale));
+
+    const small = new cv.Mat();
+    const gray = new cv.Mat();
+    const edges = new cv.Mat();
+    const dilated = new cv.Mat();
+    const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+
+    try {
+      if (scale < 1) cv.resize(srcMat, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+      else srcMat.copyTo(small);
+      const ch = small.channels();
+      if (ch === 4) cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+      else if (ch === 3) cv.cvtColor(small, gray, cv.COLOR_RGB2GRAY);
+      else small.copyTo(gray);
+
+      cv.Canny(gray, edges, 20, 60);
+      cv.dilate(edges, dilated, k3);
+
+      const g = gray.data;
+      const e = dilated.data;
+      const rgb = small.data;
+      const q = rawCorners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+      const center = q.reduce((a, b) => ({ x: a.x + b.x / 4, y: a.y + b.y / 4 }), { x: 0, y: 0 });
+
+      const makeLine = (a, b) => {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len = Math.hypot(dx, dy);
+        const dir = dx * (center.y - a.y) - dy * (center.x - a.x) > 0 ? 1 : -1;
+        const inNx = (-dy / len) * dir;
+        const inNy = (dx / len) * dir;
+        return { a, b, inNx, inNy, c: -(inNx * a.x + inNy * a.y), len };
+      };
+
+      const measureLine = (A, B, inNx, inNy, t0, t1, N, dIn1, dIn2) => {
+        const dx = B.x - A.x;
+        const dy = B.y - A.y;
+        if (Math.hypot(dx, dy) < 40) return { canny: 0, cleanIn: 0, cleanOut: 0, blackInk: 1 };
+        let valid = 0;
+        let hits = 0;
+        let clean = 0;
+        let cleanOutCnt = 0;
+        let ink = 0;
+        for (let k = 0; k < N; k += 1) {
+          const t = t0 + ((t1 - t0) * k) / Math.max(1, N - 1);
+          const px = A.x + dx * t;
+          const py = A.y + dy * t;
+          const ix = Math.round(px);
+          const iy = Math.round(py);
+          const inAx = Math.round(px + inNx * dIn1);
+          const inAy = Math.round(py + inNy * dIn1);
+          const inBx = Math.round(px + inNx * dIn2);
+          const inBy = Math.round(py + inNy * dIn2);
+          const outX = Math.round(px - inNx * 4.5);
+          const outY = Math.round(py - inNy * 4.5);
+          if (
+            ix < 1 || ix >= w - 1 || iy < 1 || iy >= h - 1 ||
+            inBx < 1 || inBx >= w - 1 || inBy < 1 || inBy >= h - 1 ||
+            outX < 1 || outX >= w - 1 || outY < 1 || outY >= h - 1
+          ) continue;
+          valid += 1;
+          if (e[iy * w + ix] > 0) hits += 1;
+          const g0 = g[iy * w + ix];
+          const gA = g[inAy * w + inAx];
+          const gB = g[inBy * w + inBx];
+          const gOut = g[outY * w + outX];
+          let chrOk = true;
+          if (ch >= 3) {
+            const pA = (inAy * w + inAx) * ch;
+            const chrA = Math.max(rgb[pA], rgb[pA + 1], rgb[pA + 2]) - Math.min(rgb[pA], rgb[pA + 1], rgb[pA + 2]);
+            if (chrA > 16) chrOk = false;
+          }
+          if (chrOk && gA >= 150 && gB >= 150 && Math.abs(gA - gB) <= 12) clean += 1;
+          if (gOut >= 135) cleanOutCnt += 1;
+          if ((gOut >= 165 && gA >= 165 && g0 < 135) || (gOut >= 170 && gOut - gB >= 18)) ink += 1;
+        }
+        if (valid < Math.floor(N * 0.65)) return { canny: 0, cleanIn: 0, cleanOut: 0, blackInk: 1 };
+        return { canny: hits / valid, cleanIn: clean / valid, cleanOut: cleanOutCnt / valid, blackInk: ink / valid };
+      };
+
+      const lines = [
+        makeLine(q[0], q[1]),
+        makeLine(q[1], q[2]),
+        makeLine(q[2], q[3]),
+        makeLine(q[3], q[0]),
+      ];
+
+      const rawTopSt = measureLine(q[0], q[1], lines[0].inNx, lines[0].inNy, 0.15, 0.85, 26, 5, 8);
+      const angTB = Math.acos(Math.max(-1, Math.min(1, -(lines[0].inNx * lines[2].inNx + lines[0].inNy * lines[2].inNy))));
+      if (rawTopSt.canny >= 0.68 && rawTopSt.cleanIn >= 0.78 && angTB < 0.045) {
+        return rawCorners;
+      }
+
+      const intersect = (L1, L2) => {
+        const det = L1.inNx * L2.inNy - L1.inNy * L2.inNx;
+        if (Math.abs(det) < 0.18) return null;
+        return {
+          x: (L1.inNy * L2.c - L2.inNy * L1.c) / det,
+          y: (L2.inNx * L1.c - L1.inNx * L2.c) / det,
+        };
+      };
+
+      const newLines = lines.map((L) => ({ ...L }));
+      let topMovedFrac = 0;
+
+      const refAng = Math.atan2(-lines[2].inNy, -lines[2].inNx);
+      const rNx = Math.cos(refAng);
+      const rNy = Math.sin(refAng);
+      const projStart = Math.min(q[0].x * rNx + q[0].y * rNy, q[1].x * rNx + q[1].y * rNy);
+      const projBot = ((q[2].x + q[3].x) * 0.5) * rNx + ((q[2].y + q[3].y) * 0.5) * rNy;
+      const span = projBot - projStart;
+      if (span >= 100) {
+        const cDot = center.x * rNx + center.y * rNy;
+        let bestTop = null;
+        let bestP = projStart;
+        for (let pVal = projStart + 4; pVal <= projStart + span * 0.44; pVal += 1.5) {
+          let bestAtP = null;
+          for (const dDeg of [-2.5, -1.2, 0, 1.2, 2.5]) {
+            const ang = refAng + (dDeg * Math.PI) / 180;
+            const nx = Math.cos(ang);
+            const ny = Math.sin(ang);
+            const px0 = center.x + rNx * (pVal - cDot);
+            const py0 = center.y + rNy * (pVal - cDot);
+            const cand = { inNx: nx, inNy: ny, c: -(nx * px0 + ny * py0) };
+            const pA = intersect(newLines[3], cand);
+            const pB = intersect(cand, newLines[1]);
+            if (!pA || !pB) continue;
+            const st = measureLine(pA, pB, nx, ny, 0.28, 0.94, 28, 5, 8);
+            const rightTouch = measureLine(pA, pB, nx, ny, 0.84, 0.98, 8, 4, 7);
+            if (st.canny >= 0.68 && rightTouch.canny >= 0.50 && st.cleanIn >= 0.75 && st.cleanOut >= 0.70 && st.blackInk <= 0.16) {
+              const sc = st.canny + rightTouch.canny * 0.3 + st.cleanIn * 0.2;
+              if (!bestAtP || sc > bestAtP.sc) bestAtP = { inNx: nx, inNy: ny, c: cand.c, a: pA, b: pB, sc };
+            }
+          }
+          if (bestAtP) {
+            bestTop = bestAtP;
+            bestP = pVal;
+            for (const dDeg of [-2.5, -1.2, 0, 1.2, 2.5]) {
+              const ang = refAng + (dDeg * Math.PI) / 180;
+              const nx = Math.cos(ang);
+              const ny = Math.sin(ang);
+              const px0 = center.x + rNx * (pVal + 1.5 - cDot);
+              const py0 = center.y + rNy * (pVal + 1.5 - cDot);
+              const cand = { inNx: nx, inNy: ny, c: -(nx * px0 + ny * py0) };
+              const pA = intersect(newLines[3], cand);
+              const pB = intersect(cand, newLines[1]);
+              if (!pA || !pB) continue;
+              const st = measureLine(pA, pB, nx, ny, 0.28, 0.94, 28, 5, 8);
+              const rightTouch = measureLine(pA, pB, nx, ny, 0.84, 0.98, 8, 4, 7);
+              const sc = st.canny + rightTouch.canny * 0.3 + st.cleanIn * 0.2;
+              if (st.canny >= 0.68 && rightTouch.canny >= 0.50 && st.cleanIn >= 0.75 && st.cleanOut >= 0.70 && st.blackInk <= 0.16 && sc > bestTop.sc) {
+                bestTop = { inNx: nx, inNy: ny, c: cand.c, a: pA, b: pB, sc };
+                bestP = pVal + 1.5;
+              }
+            }
+            break;
+          }
+        }
+        if (bestTop) {
+          newLines[0] = bestTop;
+          topMovedFrac = (bestP - projStart) / span;
+        }
+      }
+
+      if (topMovedFrac < 0.015) return rawCorners;
+
+      const curTL = intersect(newLines[3], newLines[0]);
+      const curTR = intersect(newLines[0], newLines[1]);
+      const curBR = intersect(newLines[1], newLines[2]);
+      const curBL = intersect(newLines[2], newLines[3]);
+      if (curTL && curTR && curBR && curBL) {
+        const topDx = curTR.x - curTL.x;
+        const topDy = curTR.y - curTL.y;
+        const botDx = curBR.x - curBL.x;
+        const botDy = curBR.y - curBL.y;
+
+        let bestLeft = null;
+        for (let u = 0.05; u <= 0.23; u += 0.01) {
+          let bestAtU = null;
+          const vCandidates = [0, 0.015, Math.max(0, u - 0.08), Math.max(0, u - 0.05), Math.max(0, u - 0.02), u];
+          for (const v of vCandidates) {
+            const candTL = { x: curTL.x + topDx * u, y: curTL.y + topDy * u };
+            const candBL = { x: curBL.x + botDx * v, y: curBL.y + botDy * v };
+            const candL = makeLine(candBL, candTL);
+            const cosOpp = -(candL.inNx * newLines[1].inNx + candL.inNy * newLines[1].inNy);
+            if (cosOpp < Math.cos((8.5 * Math.PI) / 180)) continue;
+            const st = measureLine(candBL, candTL, candL.inNx, candL.inNy, 0.06, 0.94, 30, 2.5, 4.5);
+            const topCorner = measureLine(candBL, candTL, candL.inNx, candL.inNy, 0.75, 0.96, 8, 2.5, 4.5);
+            if (st.canny >= 0.58 && topCorner.canny >= 0.50 && st.cleanIn >= 0.65 && st.blackInk <= 0.16) {
+              const sc = st.canny + topCorner.canny * 0.2 + st.cleanIn * 0.18;
+              if (!bestAtU || sc > bestAtU.sc) bestAtU = { ...candL, sc };
+            }
+          }
+          if (bestAtU) {
+            bestLeft = bestAtU;
+            const u2 = u + 0.01;
+            const vCand2 = [0, 0.015, Math.max(0, u2 - 0.08), Math.max(0, u2 - 0.05), Math.max(0, u2 - 0.02), u2];
+            for (const v of vCand2) {
+              const candTL = { x: curTL.x + topDx * u2, y: curTL.y + topDy * u2 };
+              const candBL = { x: curBL.x + botDx * v, y: curBL.y + botDy * v };
+              const candL = makeLine(candBL, candTL);
+              const cosOpp = -(candL.inNx * newLines[1].inNx + candL.inNy * newLines[1].inNy);
+              if (cosOpp < Math.cos((8.5 * Math.PI) / 180)) continue;
+              const st = measureLine(candBL, candTL, candL.inNx, candL.inNy, 0.06, 0.94, 30, 2.5, 4.5);
+              const topCorner = measureLine(candBL, candTL, candL.inNx, candL.inNy, 0.75, 0.96, 8, 2.5, 4.5);
+              const sc = st.canny + topCorner.canny * 0.2 + st.cleanIn * 0.18;
+              if (st.canny >= 0.58 && topCorner.canny >= 0.50 && st.cleanIn >= 0.65 && st.blackInk <= 0.16 && sc > bestLeft.sc) {
+                bestLeft = { ...candL, sc };
+              }
+            }
+            break;
+          }
+        }
+        if (bestLeft) {
+          newLines[3] = bestLeft;
+        }
+      }
+
+      const rq = [
+        intersect(newLines[3], newLines[0]),
+        intersect(newLines[0], newLines[1]),
+        intersect(newLines[1], newLines[2]),
+        intersect(newLines[2], newLines[3]),
+      ];
+      if (rq.some((p) => !p || p.x < -4 || p.x > w + 4 || p.y < -4 || p.y > h + 4)) return rawCorners;
+
+      return rq.map((p) => ({
+        x: Math.max(0, Math.min(origW - 1, p.x / scale)),
+        y: Math.max(0, Math.min(origH - 1, p.y / scale)),
+      }));
+    } finally {
+      small.delete();
+      gray.delete();
+      edges.delete();
+      dilated.delete();
+      k3.delete();
+    }
   }
 
   function detectCornersFromMat(cv, srcMat, options) {
@@ -1532,6 +1924,7 @@
     analyzeMlQuad,
     scoreQuadOnMat,
     scoreMlPaperOnMat,
+    refineMlTopSheet,
     orderCorners,
     quadArea,
     quadIoU,
