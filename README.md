@@ -8,6 +8,8 @@
 2. 홈 화면 아이콘을 눌러 문서를 비추면 최대 지원 해상도로 초점이 가장 선명한 프레임을 무음 자동 촬영합니다.
 3. 보정 모드(`원본`·`문서`·`컬러`·`흑백`)와 화질(`고화질` 기본 / `표준`)을 고른 뒤 **[저장] → 파일에 저장 → 원하는 iCloud Drive 폴더**를 선택합니다.
 
+v6을 받으려면 홈 화면 앱을 완전히 닫았다가 다시 엽니다. 한 장을 찍으면 `새 페이지를 기다리는 중`이 표시됩니다. 이 상태에서도 촬영 버튼을 누를 수 있습니다.
+
 ## 오픈소스 라이선스
 - OpenCV.js (Apache-2.0)
 - jscanify (MIT)
@@ -15,3 +17,7 @@
 - pdf-lib (MIT)
 - DocCornerNet LEAN 문서 코너 모델 (scanic-ml 0.2.0, MIT) — `models/LICENSE.txt`
 - ONNX Runtime Web 1.23.2 및 scanic-ml 최소 WASM 빌드 (MIT) — `lib/ort/LICENSE.txt`
+
+모델 학습에 쓰인 DocCornerDataset에는 MIDV-500, MIDV-2019, SmartDoc의 연구용 표시 자료가 포함됩니다. 이 앱은 학습 데이터 이미지를 배포하지 않으며, 현재 개인·비상업 용도로 공개하는 형태는 유지할 수 있습니다. 상업용 서비스나 기관 공식 배포로 전환하기 전에는 상업 이용이 허용된 데이터로 학습한 모델로 교체하거나 법무 검토를 거쳐야 합니다.
+
+[DocCornerDataset 데이터 카드](https://huggingface.co/datasets/mapo80/DocCornerDataset)

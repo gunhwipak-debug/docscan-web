@@ -61,7 +61,6 @@
     splitBook: false,
     capturing: false,
     saving: false,
-    lastAutoCaptureAt: 0,
     lastSharpness: 0,
     lastAddedIds: new Set(),
     pages: [],              // [{ id, blob, rawBlob, corners, rotation, mode, order, thumbUrl, width, height }]
@@ -578,13 +577,13 @@
 
   function updateEngineStatus() {
     if (ml.ready) {
-      cvStatus.textContent = '준비됨 · v5 ML';
+      cvStatus.textContent = '준비됨 · v6 ML';
       cvStatus.classList.add('ok');
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v5' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v6' : '로딩...';
       cvStatus.classList.toggle('ok', false);
     } else if (state.cvReady) {
-      cvStatus.textContent = '준비됨 · v5 기본';
+      cvStatus.textContent = '준비됨 · v6 기본';
       cvStatus.classList.add('ok');
     }
   }
@@ -682,16 +681,99 @@
     }
   }
 
+  const pageCanvas = document.createElement('canvas');
+  const pageCtx = pageCanvas.getContext('2d', { willReadFrequently: true });
+  const PAGE_GRID = 16;
+  const PAGE_SAMPLE_OFFSETS = [0.25, 0.75];
+  const pageCosines = Array.from({ length: 8 }, (_, f) =>
+    Array.from({ length: PAGE_GRID }, (_, x) => Math.cos(Math.PI * f * (x + 0.5) / PAGE_GRID))
+  );
+  let capturedPage = null;
+  let missingPageSince = null;
+  let changedPageSince = null;
+
+  function fingerprintPage(corners) {
+    const scale = 192 / Math.max(video.videoWidth, video.videoHeight);
+    const w = Math.max(1, Math.round(video.videoWidth * scale));
+    const h = Math.max(1, Math.round(video.videoHeight * scale));
+    if (pageCanvas.width !== w || pageCanvas.height !== h) {
+      pageCanvas.width = w;
+      pageCanvas.height = h;
+    }
+    pageCtx.drawImage(video, 0, 0, w, h);
+    const rgba = pageCtx.getImageData(0, 0, w, h).data;
+    const [tl, tr, br, bl] = corners;
+    const tones = new Float32Array(PAGE_GRID ** 2);
+    for (let y = 0; y < PAGE_GRID; y += 1) {
+      for (let x = 0; x < PAGE_GRID; x += 1) {
+        let sum = 0;
+        for (const dy of PAGE_SAMPLE_OFFSETS) {
+          for (const dx of PAGE_SAMPLE_OFFSETS) {
+            const u = 0.07 + 0.86 * (x + dx) / PAGE_GRID;
+            const v = 0.07 + 0.86 * (y + dy) / PAGE_GRID;
+            const px = (tl.x * (1 - u) + tr.x * u) * (1 - v) + (bl.x * (1 - u) + br.x * u) * v;
+            const py = (tl.y * (1 - u) + tr.y * u) * (1 - v) + (bl.y * (1 - u) + br.y * u) * v;
+            const ix = Math.max(0, Math.min(w - 1, Math.round(px * scale)));
+            const iy = Math.max(0, Math.min(h - 1, Math.round(py * scale)));
+            const i = (iy * w + ix) * 4;
+            sum += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+          }
+        }
+        tones[y * PAGE_GRID + x] = sum / 4;
+      }
+    }
+    const rows = tones.map((_, i) => {
+      const y = Math.floor(i / PAGE_GRID);
+      const f = i % PAGE_GRID;
+      return f < 8 ? pageCosines[f].reduce((sum, c, x) => sum + c * tones[y * PAGE_GRID + x], 0) : 0;
+    });
+    const coefficients = Array.from({ length: 63 }, (_, i) =>
+      pageCosines[Math.floor((i + 1) / 8)].reduce((sum, c, y) => sum + c * rows[y * PAGE_GRID + (i + 1) % 8], 0)
+    );
+    const median = coefficients.slice().sort((a, b) => a - b)[31];
+    return { corners, tones, hash: coefficients.map((value) => value > median) };
+  }
+
+  function isNewPage(previous, current, diagonal) {
+    const movement = current.corners.reduce((sum, p, i) =>
+      sum + Math.hypot(p.x - previous.corners[i].x, p.y - previous.corners[i].y), 0
+    ) / 4;
+    if (movement >= diagonal * 0.07) return true;
+
+    const distance = current.hash.reduce((sum, bit, i) => sum + Number(bit !== previous.hash[i]), 0);
+    if (distance < 14) return false;
+    // 조명 변화와 손처럼 한쪽에만 생긴 변화를 걸러낸다.
+    const differences = current.tones.map((value, i) => value - previous.tones[i]);
+    const lightShift = differences.slice().sort()[PAGE_GRID ** 2 / 2];
+    const changed = [0, 0, 0, 0];
+    differences.forEach((value, i) => {
+      const quadrant = (i % PAGE_GRID >= PAGE_GRID / 2 ? 1 : 0) + (i >= PAGE_GRID ** 2 / 2 ? 2 : 0);
+      if (Math.abs(value - lightShift) >= 18) changed[quadrant] += 1;
+    });
+    return changed.filter((count) => count >= 5).length >= 3;
+  }
+
+  function updatePagePresence(fullCorners, reason, now) {
+    if (fullCorners || reason === 'clipped' || !capturedPage) {
+      missingPageSince = null;
+      return;
+    }
+    missingPageSince ??= now;
+    if (now - missingPageSince >= 1200) capturedPage = null;
+  }
+
   /**
    * 검출 결과(영상 전체 좌표) 공통 처리: 추적·잠금·안내 문구·자동 촬영.
    * info.clippedCorners: 화면 가장자리에 붙은 모서리 수, info.reason: 게이트 거부 이유
    */
   function applyDetection(tracker, fullCorners, region, info) {
+    const now = performance.now();
+    if (!state.capturing) updatePagePresence(fullCorners, info.reason, now);
     const tracked = tracker.update(fullCorners, video.videoWidth, video.videoHeight);
-    const isLocked = Boolean(tracked.isLocked);
     const clipped = fullCorners ? info.clippedCorners || 0 : 0;
+    const isLocked = Boolean(tracked.isLocked && !clipped && info.reason !== 'clipped');
     // 한 번만 잡힌 사각형은 보여 주지 않는다 (엉뚱한 사각형 깜빡임 방지)
-    const show = tracked.corners && (isLocked || tracker.seenCount >= 2);
+    const show = info.reason !== 'clipped' && tracked.corners && (isLocked || tracker.seenCount >= 2);
 
     state.targetCorners = show ? tracked.corners.map((p) => ({ x: p.x, y: p.y })) : null;
     state.isLocked = Boolean(show && isLocked);
@@ -699,6 +781,7 @@
     state.trackerState = show ? (isLocked ? 'locked' : 'tracking') : 'searching';
     state.lastClipped = clipped;
 
+    if (!isLocked || !fullCorners) changedPageSince = null;
     if (!show) {
       shutterBtn.classList.remove('ready');
       if (info.reason === 'clipped') {
@@ -713,9 +796,25 @@
     }
 
     shutterBtn.classList.add('ready');
-    if (clipped > 0) {
+    if (clipped > 0 || info.reason === 'clipped') {
       setHintState('tracking', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요');
       return;
+    }
+
+    let signature = null;
+    if (state.autoCapture && capturedPage) {
+      if (isLocked && fullCorners && !state.capturing) {
+        signature = fingerprintPage(tracked.corners);
+        if (isNewPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH))) {
+          changedPageSince ??= now;
+        } else {
+          changedPageSince = null;
+        }
+      }
+      if (changedPageSince === null || now - changedPageSince < 750) {
+        setHintState(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중');
+        return;
+      }
     }
 
     let isSharpEnough = true;
@@ -744,19 +843,15 @@
       );
     }
 
-    if (state.autoCapture && isLocked && isSharpEnough && state.cvReady && !state.capturing) {
-      const now = Date.now();
-      if (now - state.lastAutoCaptureAt > 2400) {
-        state.lastAutoCaptureAt = now;
-        captureFromVideo();
-      }
+    if (state.autoCapture && isLocked && fullCorners && isSharpEnough && state.cvReady && !state.capturing) {
+      captureFromVideo(signature || fingerprintPage(tracked.corners));
     }
   }
 
   const paperCanvas = document.createElement('canvas');
   const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
   // 보이는 영역을 320px로 줄여 그린 뒤, region 좌표(local)의 사각형을 고전 점수기로 채점한다.
-  function scorePaperOnRegion(region, local) {
+  function scorePaperOnRegion(region, local, prob, clippedCorners) {
     const scale = Math.min(1, 320 / Math.max(region.srcW, region.srcH));
     const w = Math.max(1, Math.round(region.srcW * scale));
     const h = Math.max(1, Math.round(region.srcH * scale));
@@ -767,7 +862,9 @@
     paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
     const m = cv.imread(paperCanvas);
     try {
-      return window.DocScanEngine.scoreQuadOnMat(cv, m, local.map((p) => ({ x: p.x * scale, y: p.y * scale })));
+      return window.DocScanEngine.scoreMlPaperOnMat(
+        cv, m, local.map((p) => ({ x: p.x * scale, y: p.y * scale })), prob, clippedCorners
+      );
     } finally {
       m.delete();
     }
@@ -782,9 +879,11 @@
       gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
       if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
         // 앙상블: 고전 종이 점수로 다시 확인 (모니터 화면 차단)
-        const paper = scorePaperOnRegion(region, local);
-        state.lastPaperScore = paper;
-        if (paper < window.DocScanEngine.ML_PAPER_MIN) gate = { ok: false, reason: 'not_paper', clippedCorners: gate.clippedCorners };
+        const paper = scorePaperOnRegion(region, local, msg.prob, gate.clippedCorners);
+        state.lastPaperScore = paper.score;
+        if (paper.score < window.DocScanEngine.ML_PAPER_MIN && !paper.lowContrast) {
+          gate = { ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper', clippedCorners: gate.clippedCorners };
+        }
       }
       if (gate.ok) fullCorners = local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY }));
     }
@@ -897,13 +996,16 @@
     return { canvas: bestCanvas, score: bestScore };
   }
 
-  async function captureFromVideo() {
+  async function captureFromVideo(signature = null) {
     if (!state.cameraReady || !video.videoWidth || state.capturing) return;
     state.capturing = true;
     shutterBtn.disabled = true;
     try {
       const tr = activeTracker();
       let corners = tr.current && state.targetCorners ? tr.current.map((p) => ({ x: p.x, y: p.y })) : null;
+      if (!signature && corners && !state.lastClipped) {
+        try { signature = fingerprintPage(corners); } catch (_) {}
+      }
 
       const picked = await captureSharpestFrame(corners, 4, 55);
       const fullCanvas = picked.canvas;
@@ -927,6 +1029,11 @@
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
       } else {
         openNewCaptureEditor(fullCanvas, corners);
+      }
+      if (signature) {
+        capturedPage = signature;
+        missingPageSince = null;
+        changedPageSince = null;
       }
     } catch (err) {
       showToast(`촬영 오류: ${err.message}`);
@@ -1397,6 +1504,10 @@
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
+    capturedPage = null;
+    missingPageSince = null;
+    changedPageSince = null;
+    resetTrackers();
     if (activeStream) {
       activeStream.getTracks().forEach((t) => {
         try { t.stop(); } catch (_) {}
@@ -1578,6 +1689,7 @@
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
+    changedPageSince = null;
     showToast(state.autoCapture ? '자동 촬영 켜짐' : '수동 버튼 촬영');
   });
 
@@ -1615,7 +1727,7 @@
     showToast('모두 비움');
   });
 
-  shutterBtn.addEventListener('click', captureFromVideo);
+  shutterBtn.addEventListener('click', () => captureFromVideo());
   saveBtn.addEventListener('click', handleSaveClick);
   retryCameraBtn.addEventListener('click', startCamera);
   readyShareBtn.addEventListener('click', async () => {

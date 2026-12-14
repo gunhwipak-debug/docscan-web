@@ -676,6 +676,62 @@
     }
   }
 
+  // 저대비 예외는 종이와 주변이 모두 밝고 중성적인 경우에만 적용한다.
+  // 예측 변에서 떨어진 쌍을 비교해 모델의 좌표 오차를 흡수하고, 검은 베젤은 제외한다.
+  function scoreMlPaperOnMat(cv, srcMat, quad, prob, clippedCorners) {
+    const score = scoreQuadOnMat(cv, srcMat, quad);
+    if (score >= ML_PAPER_MIN || prob < 0.95 || clippedCorners > 0) return { score, lowContrast: false };
+
+    const w = srcMat.cols;
+    const h = srcMat.rows;
+    const channels = srcMat.channels();
+    const data = srcMat.data;
+    const inset = Math.min(w, h) * 0.05;
+    const levels = [];
+    const center = quad.reduce((p, q) => ({ x: p.x + q.x / 4, y: p.y + q.y / 4 }), { x: 0, y: 0 });
+    const lightness = (x, y) => {
+      if (x < 0 || y < 0 || x >= w || y >= h) return -1;
+      const i = (y * w + x) * channels;
+      if (channels < 3) return data[i];
+      const low = Math.min(data[i], data[i + 1], data[i + 2]);
+      const high = Math.max(data[i], data[i + 1], data[i + 2]);
+      return high - low <= 24 ? low : -1;
+    };
+    for (let i = 0; i < 4; i += 1) {
+      const a = quad[i];
+      const b = quad[(i + 1) % 4];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      const direction = dx * (center.y - a.y) - dy * (center.x - a.x) > 0 ? 1 : -1;
+      const nx = (-dy / len) * inset * direction;
+      const ny = (dx / len) * inset * direction;
+      const gains = [];
+      const bezelHits = [0, 0, 0, 0];
+      for (let j = 1; j <= 9; j += 1) {
+        const t = j / 10;
+        const x = a.x + dx * t;
+        const y = a.y + dy * t;
+        const inside = lightness(Math.round(x + nx), Math.round(y + ny));
+        const outside = lightness(Math.round(x - nx), Math.round(y - ny));
+        if (inside >= 195 && outside >= 195 && Math.abs(inside - outside) <= 28) gains.push(inside - outside);
+        bezelHits.forEach((_, k) => {
+          const offset = (k + 1) * 0.17;
+          const bx = Math.round(x - nx * offset);
+          const by = Math.round(y - ny * offset);
+          if (bx < 0 || bx >= w || by < 0 || by >= h) return;
+          const p = (by * w + bx) * channels;
+          const max = channels >= 3 ? Math.max(data[p], data[p + 1], data[p + 2]) : data[p];
+          if (max < 135) bezelHits[k] += 1;
+        });
+      }
+      if (gains.length < 6 || bezelHits.some((hits) => hits >= 6)) return { score, lowContrast: false };
+      gains.sort((a, b) => a - b);
+      levels.push(gains[Math.floor(gains.length / 2)]);
+    }
+    return { score, lowContrast: levels.filter((v) => v >= 4).length >= 2 && levels.every((v) => v >= -4) };
+  }
+
   function detectCornersFromMat(cv, srcMat, options) {
     const opts = options || {};
     const maxDim = opts.detectMaxDim || 480;
@@ -1475,6 +1531,7 @@
     ML_PAPER_MIN,
     analyzeMlQuad,
     scoreQuadOnMat,
+    scoreMlPaperOnMat,
     orderCorners,
     quadArea,
     quadIoU,
