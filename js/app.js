@@ -565,9 +565,14 @@
   mlCanvas.width = ML_INPUT;
   mlCanvas.height = ML_INPUT;
   const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true });
+  const refineCanvas = document.createElement('canvas');
+  refineCanvas.width = 256;
+  refineCanvas.height = 256;
+  const refineCtx = refineCanvas.getContext('2d', { willReadFrequently: true });
   const ml = {
     worker: null,
     ready: false,
+    refinerReady: false,
     failed: false,
     busy: false,
     reqId: 0,
@@ -587,14 +592,14 @@
           : '준비됨';
     const isTracking = state.trackerState === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v7 ML`;
+      cvStatus.textContent = `${phaseLabel} · v8 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v7' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v8' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v7 기본`;
+      cvStatus.textContent = `${phaseLabel} · v8 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -671,6 +676,7 @@
     if (ml.failed) return;
     ml.failed = true;
     ml.ready = false;
+    ml.refinerReady = false;
     ml.busy = false;
     ml.pending = null;
     if (ml.worker) {
@@ -715,6 +721,8 @@
         if (state.cameraReady && state.trackerState === 'searching') {
           setHintState('searching', '문서를 비추면 잠금 후 자동으로 무음 촬영합니다');
         }
+      } else if (msg.type === 'refiner') {
+        ml.refinerReady = msg.ready;
       } else if (msg.type === 'result') {
         if (!ml.pending || ml.pending.id !== msg.id) return;
         const pendingInfo = ml.pending;
@@ -938,28 +946,39 @@
 
   const paperCanvas = document.createElement('canvas');
   const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
-  // 추론 입력 시점에 이미 640px로 한 번만 축소해 둔 paperCanvas를 그대로 재사용한다 (video 이중 복사 및 시간차 제거).
-  function scoreAndRefineMlOnStage(pendingInfo, local, prob, clippedCorners) {
-    const t0 = performance.now();
+  // 두 모델과 종이 판정에 같은 640px 프레임을 사용한다.
+  function scoreAndRefineMlOnStage(m, pendingInfo, local, prob, clippedCorners) {
+    const engine = window.DocScanEngine;
     const { region, scale } = pendingInfo;
-    const m = cv.imread(paperCanvas);
-    try {
-      const scaledLocal = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-      const paper = window.DocScanEngine.scoreMlPaperOnMat(cv, m, scaledLocal, prob, clippedCorners);
-      let outLocal = local;
-      const accepted = paper.score >= window.DocScanEngine.ML_PAPER_MIN || paper.lowContrast;
-      if (accepted && (paper.lowContrast || paper.score < 0.80) && window.DocScanEngine.refineMlTopSheet) {
-        const refinedScaled = window.DocScanEngine.refineMlTopSheet(cv, m, scaledLocal);
-        const candLocal = refinedScaled.map((p) => ({ x: p.x / scale, y: p.y / scale }));
-        if (window.DocScanEngine.analyzeMlQuad(candLocal, region.srcW, region.srcH, prob).ok) {
-          outLocal = candLocal;
-        }
+    const scaledLocal = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+    const paper = engine.scoreMlPaperOnMat(cv, m, scaledLocal, prob, clippedCorners);
+    const accepted = paper.score >= engine.ML_PAPER_MIN || paper.lowContrast;
+    if (accepted && (paper.lowContrast || paper.score < 0.80)) {
+      const refined = engine.refineMlTopSheet(cv, m, scaledLocal);
+      const candidate = refined.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+      if (engine.analyzeMlQuad(candidate, region.srcW, region.srcH, prob).ok) {
+        local = candidate;
       }
-      lastPostMs = performance.now() - t0;
-      return { score: paper.score, lowContrast: paper.lowContrast, local: outLocal };
-    } finally {
-      m.delete();
     }
+    return { ...paper, accepted, local };
+  }
+
+  function refineWithDocAligner(m, pendingInfo, heatmap, primary, prob) {
+    const engine = window.DocScanEngine;
+    const { region, scale } = pendingInfo;
+    const { srcW, srcH } = region;
+    const corners = engine.decodeDocAlignerHeatmap(cv, heatmap, m.cols, m.rows);
+    if (!corners) return null;
+    const local = corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+    // 히트맵 네 개의 기준 통과는 문서 확률과 별개다.
+    const gate = engine.analyzeMlQuad(local, srcW, srcH, 1);
+    if (!gate.ok) return null;
+    const secondary = scoreAndRefineMlOnStage(m, pendingInfo, local, 1, gate.clippedCorners);
+    if (!secondary.accepted) return null;
+    const blended = engine.combineMlQuads(primary.local, secondary.local, srcW, srcH, primary.lowContrast);
+    if (blended === primary.local) return null;
+    const finalGate = engine.analyzeMlQuad(blended, srcW, srcH, prob);
+    return finalGate.ok ? { local: blended, gate: finalGate } : null;
   }
 
   function handleMlResult(msg, pendingInfo) {
@@ -973,13 +992,26 @@
       let local = [0, 1, 2, 3].map((i) => ({ x: msg.coords[i * 2] * region.srcW, y: msg.coords[i * 2 + 1] * region.srcH }));
       gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
       if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
-        // 앙상블: 종이·모니터 구분 게이트 + 겹친 용지 맨 위 문서 보정
-        const paper = scoreAndRefineMlOnStage(pendingInfo, local, msg.prob, gate.clippedCorners);
-        state.lastPaperScore = paper.score;
-        state.lastLowContrast = Boolean(paper.lowContrast);
-        local = paper.local;
-        if (paper.score < window.DocScanEngine.ML_PAPER_MIN && !paper.lowContrast) {
-          gate = { ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper', clippedCorners: gate.clippedCorners };
+        const t0 = performance.now();
+        const m = cv.imread(paperCanvas);
+        try {
+          const paper = scoreAndRefineMlOnStage(m, pendingInfo, local, msg.prob, gate.clippedCorners);
+          state.lastPaperScore = paper.score;
+          state.lastLowContrast = Boolean(paper.lowContrast);
+          local = paper.local;
+          if (!paper.accepted) {
+            gate = { ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper', clippedCorners: gate.clippedCorners };
+          } else if (msg.heatmap) {
+            try {
+              const refined = refineWithDocAligner(m, pendingInfo, msg.heatmap, paper, msg.prob);
+              if (refined) ({ local, gate } = refined);
+            } catch (_) {
+              // 보조 모델 후처리를 못해도 검증된 주 모델 결과는 유지한다.
+            }
+          }
+        } finally {
+          m.delete();
+          lastPostMs = performance.now() - t0;
         }
       }
       if (gate.ok) fullCorners = local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY }));
@@ -1014,12 +1046,20 @@
     }
     paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
     mlCtx.drawImage(paperCanvas, 0, 0, w, h, 0, 0, ML_INPUT, ML_INPUT);
-    const img = mlCtx.getImageData(0, 0, ML_INPUT, ML_INPUT);
+    const pixels = mlCtx.getImageData(0, 0, ML_INPUT, ML_INPUT).data.buffer;
+    let refinePixels = null;
+    if (ml.refinerReady && state.cvReady) {
+      refineCtx.drawImage(paperCanvas, 0, 0, w, h, 0, 0, refineCanvas.width, refineCanvas.height);
+      refinePixels = refineCtx.getImageData(0, 0, refineCanvas.width, refineCanvas.height).data.buffer;
+    }
     ml.reqId += 1;
     ml.busy = true;
     ml.sentAt = now;
     ml.pending = { id: ml.reqId, region: { ...region }, scale };
-    ml.worker.postMessage({ type: 'infer', id: ml.reqId, pixels: img.data.buffer }, [img.data.buffer]);
+    ml.worker.postMessage(
+      { type: 'infer', id: ml.reqId, pixels, refinePixels },
+      refinePixels ? [pixels, refinePixels] : [pixels]
+    );
   }
 
   function runClassicStep(region) {
@@ -1982,6 +2022,7 @@
       isLocked: state.isLocked,
       stableCount: activeTracker().stableCount,
       mlReady: ml.ready,
+      mlRefinerReady: ml.refinerReady,
       mlFailed: ml.failed,
       mlLoadMs: ml.loadMs,
       mlLastMs: ml.lastMs,

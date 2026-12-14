@@ -1907,6 +1907,65 @@
     return { ok: true, reason: null, clippedCorners };
   }
 
+  // DocAligner 공식 구현과 같이 0.30 이상인 가장 큰 윤곽의 무게중심을 사용한다.
+  function decodeDocAlignerHeatmap(cv, heatmap, w, h) {
+    const size = 128;
+    const area = size * size;
+    const raw = new cv.Mat(size, size, cv.CV_32FC1);
+    const resized = new cv.Mat();
+    const mask = new cv.Mat(h, w, cv.CV_8UC1);
+    try {
+      const corners = [];
+      for (let i = 0; i < 4; i += 1) {
+        raw.data32F.set(heatmap.subarray(i * area, (i + 1) * area));
+        cv.resize(raw, resized, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
+        const values = resized.data32F;
+        const pixels = mask.data;
+        for (let j = 0; j < values.length; j += 1) pixels[j] = values[j] >= 0.30 ? 255 : 0;
+        const contours = new cv.MatVector();
+        const hierarchy = new cv.Mat();
+        let bestArea = 0;
+        let bestPoint = null;
+        try {
+          cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+          for (let j = 0; j < contours.size(); j += 1) {
+            const contour = contours.get(j);
+            try {
+              const moments = cv.moments(contour, false);
+              if (moments.m00 > bestArea) {
+                bestArea = moments.m00;
+                bestPoint = { x: moments.m10 / bestArea, y: moments.m01 / bestArea };
+              }
+            } finally {
+              contour.delete();
+            }
+          }
+        } finally {
+          contours.delete();
+          hierarchy.delete();
+        }
+        if (!bestPoint) return null;
+        corners.push(bestPoint);
+      }
+      return corners;
+    } finally {
+      raw.delete();
+      resized.delete();
+      mask.delete();
+    }
+  }
+
+  function combineMlQuads(primary, secondary, w, h, lowContrast) {
+    if (quadIoU(primary, secondary) < 0.85) return primary;
+    // 대비가 뚜렷한 장면에서는 작은 후보 차이로 검증된 윤곽을 움직이지 않는다.
+    const maxShift = Math.max(...primary.map((p, i) => dist(p, secondary[i])));
+    if (!lowContrast && maxShift < Math.hypot(w, h) * 0.02) return primary;
+    return primary.map((p, i) => ({
+      x: (p.x + secondary[i].x) / 2,
+      y: (p.y + secondary[i].y) / 2,
+    }));
+  }
+
   // v5 ML 결과용 추적기 설정 (10~15Hz 검출 기준, 정지 후 약 0.5초 안에 잠금)
   const ML_TRACKER_OPTIONS = {
     stableThresholdRatio: 0.012,
@@ -1922,6 +1981,8 @@
     ML_TRACKER_OPTIONS,
     ML_PAPER_MIN,
     analyzeMlQuad,
+    decodeDocAlignerHeatmap,
+    combineMlQuads,
     scoreQuadOnMat,
     scoreMlPaperOnMat,
     refineMlTopSheet,

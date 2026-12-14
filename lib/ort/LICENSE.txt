@@ -1,5 +1,6 @@
 ort.wasm.min.mjs — onnxruntime-web 1.23.2 (https://github.com/microsoft/onnxruntime)
 ort-wasm-simd-threaded.{mjs,wasm} — custom minimal build of ONNX Runtime 1.23.2 from scanic-ml 0.2.0 (MIT, https://github.com/marquaye/scanic)
+../ort-extra/ort-wasm-simd-threaded.{mjs,wasm} — standard ONNX Runtime Web 1.23.2 WASM build (MIT, https://www.npmjs.com/package/onnxruntime-web/v/1.23.2)
 
 MIT License
 

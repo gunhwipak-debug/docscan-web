@@ -1,6 +1,7 @@
 doccornernet_lean.ort — scanic-ml 0.2.0 (https://github.com/marquaye/scanic, scanic-ml/)
 Architecture: DocCornerNet-CoordClass (https://github.com/mapo80/DocCornerNet-CoordClass, MIT)
 Trained on DocCornerDataset (https://huggingface.co/datasets/mapo80/DocCornerDataset); see that dataset card for source dataset licenses.
+docaligner_lcnet100_fp32.onnx — DocAligner 1.1.1 LCNet100 FP32 (https://github.com/DocsaidLab/DocAligner/releases/tag/1.1.1; Apache-2.0, see DocAligner-LICENSE.txt).
 
 MIT License
 

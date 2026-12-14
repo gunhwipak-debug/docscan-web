@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docscan-standalone-v7';
+const CACHE_NAME = 'docscan-standalone-v8';
 const CORE_SHELL = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const CORE_SHELL = [
   './js/app.js',
   './js/ml-infer.mjs',
   './js/ml-worker.mjs',
+  './js/docaligner.mjs',
   './lib/ort/ort.wasm.min.mjs',
   './lib/ort/ort-wasm-simd-threaded.mjs',
   './lib/ort/ort-wasm-simd-threaded.wasm',
