@@ -12,6 +12,7 @@
   const resPill = document.getElementById('resPill');
   const clearBtn = document.getElementById('clearBtn');
   const thumbStrip = document.getElementById('thumbStrip');
+  const stageEl = document.querySelector('.stage');
   const shutterBtn = document.getElementById('shutterBtn');
   const continuousBtn = document.getElementById('continuousBtn');
   const autoBtn = document.getElementById('autoBtn');
@@ -71,6 +72,10 @@
       missLimit: 6,
       switchConfirmFrames: 3,
     }),
+    // v5 ML 결과 전용 추적기 (ML 출력은 떨림이 작아 더 빨리 잠근다)
+    mlTracker: new window.DocScanEngine.CornerTracker(window.DocScanEngine.ML_TRACKER_OPTIONS),
+    lastClipped: 0,
+    lastMlProb: 0,
     targetCorners: null,
     displayCorners: null,
     trackerState: 'searching', // searching | tracking | locked
@@ -156,6 +161,7 @@
   }
 
   function renderThumbStrip() {
+    if (stageEl) stageEl.classList.toggle('has-thumbs', state.pages.length > 0);
     if (state.pages.length === 0) {
       thumbStrip.style.display = 'none';
       thumbStrip.innerHTML = '';
@@ -408,6 +414,31 @@
     return { scale, offX, offY, drawW, drawH };
   }
 
+  /**
+   * object-fit: cover 배치 계산. 화면 좌표 = off + 영상 좌표 * scale.
+   * src*: 화면에 실제로 보이는 영상 영역(영상 px). 인식은 이 영역만 쓴다.
+   */
+  function getCoverBox(containerW, containerH, contentW, contentH) {
+    if (!contentW || !contentH || !containerW || !containerH) {
+      return { scale: 1, offX: 0, offY: 0, drawW: containerW, drawH: containerH, srcX: 0, srcY: 0, srcW: contentW || 0, srcH: contentH || 0 };
+    }
+    const scale = Math.max(containerW / contentW, containerH / contentH);
+    const drawW = contentW * scale;
+    const drawH = contentH * scale;
+    const offX = (containerW - drawW) / 2;
+    const offY = (containerH - drawH) / 2;
+    const srcW = Math.min(contentW, containerW / scale);
+    const srcH = Math.min(contentH, containerH / scale);
+    const srcX = (contentW - srcW) / 2;
+    const srcY = (contentH - srcH) / 2;
+    return { scale, offX, offY, drawW, drawH, srcX, srcY, srcW, srcH };
+  }
+
+  function getVisibleVideoRegion() {
+    const rect = overlay.getBoundingClientRect();
+    return getCoverBox(rect.width, rect.height, video.videoWidth, video.videoHeight);
+  }
+
   function drawOverlay(corners, isLocked, stableRatio) {
     const rect = overlay.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
@@ -435,7 +466,7 @@
 
     if (!corners || corners.length !== 4 || !video.videoWidth) return;
 
-    const box = getContainBox(rect.width, rect.height, video.videoWidth, video.videoHeight);
+    const box = getCoverBox(rect.width, rect.height, video.videoWidth, video.videoHeight);
     const pts = corners.map((p) => ({
       x: box.offX + p.x * box.scale,
       y: box.offY + p.y * box.scale,
@@ -528,95 +559,311 @@
     hintBanner.classList.toggle('locked', mode === 'locked');
   }
 
+  // ===== v5 ML 코너 검출 (Web Worker) =====
+  const ML_INPUT = 224;
+  const mlCanvas = document.createElement('canvas');
+  mlCanvas.width = ML_INPUT;
+  mlCanvas.height = ML_INPUT;
+  const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true });
+  const ml = {
+    worker: null,
+    ready: false,
+    failed: false,
+    busy: false,
+    reqId: 0,
+    pending: null, // { id, region }
+    lastMs: 0,
+    loadMs: 0,
+  };
+
+  function updateEngineStatus() {
+    if (ml.ready) {
+      cvStatus.textContent = '준비됨 · v5 ML';
+      cvStatus.classList.add('ok');
+    } else if (!ml.failed && ml.worker) {
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v5' : '로딩...';
+      cvStatus.classList.toggle('ok', false);
+    } else if (state.cvReady) {
+      cvStatus.textContent = '준비됨 · v5 기본';
+      cvStatus.classList.add('ok');
+    }
+  }
+
+  function markMlFailed(reason) {
+    if (ml.failed) return;
+    ml.failed = true;
+    ml.ready = false;
+    ml.busy = false;
+    ml.pending = null;
+    if (ml.worker) {
+      try { ml.worker.terminate(); } catch (_) {}
+    }
+    ml.worker = null;
+    window.__docscanMlError = reason || 'unknown';
+    updateEngineStatus();
+  }
+
+  function initMlDetector() {
+    if (typeof Worker === 'undefined') {
+      markMlFailed('Worker 미지원');
+      return;
+    }
+    try {
+      ml.worker = new Worker('./js/ml-worker.mjs', { type: 'module' });
+    } catch (err) {
+      markMlFailed(err && err.message);
+      return;
+    }
+    const loadTimeout = setTimeout(() => {
+      if (!ml.ready) markMlFailed('모델 준비 시간 초과');
+    }, 30000);
+    ml.worker.onerror = (ev) => {
+      clearTimeout(loadTimeout);
+      markMlFailed((ev && ev.message) || '워커 오류');
+    };
+    ml.worker.onmessage = (ev) => {
+      const msg = ev.data || {};
+      if (msg.type === 'ready') {
+        clearTimeout(loadTimeout);
+        ml.ready = true;
+        ml.loadMs = msg.ms;
+        try { localStorage.setItem('docscan-ml-ready', '1'); } catch (_) {}
+        updateEngineStatus();
+        if (state.cameraReady && state.trackerState === 'searching') {
+          setHintState('searching', '문서를 비추면 잠금 후 자동으로 무음 촬영합니다');
+        }
+      } else if (msg.type === 'result') {
+        if (!ml.pending || ml.pending.id !== msg.id) return;
+        const region = ml.pending.region;
+        ml.pending = null;
+        ml.busy = false;
+        ml.lastMs = msg.ms;
+        handleMlResult(msg, region);
+      } else if (msg.type === 'error') {
+        clearTimeout(loadTimeout);
+        if (!ml.ready) markMlFailed(msg.message);
+        else {
+          ml.busy = false;
+          ml.pending = null;
+        }
+      }
+    };
+    ml.worker.postMessage({ type: 'init' });
+    updateEngineStatus();
+  }
+
+  function activeTracker() {
+    return ml.ready ? state.mlTracker : state.tracker;
+  }
+
+  function resetTrackers() {
+    state.tracker.reset();
+    state.mlTracker.reset();
+  }
+
+  // 선명도 점수: 화면에 보이는 영역을 480px로 줄여 문서 내부만 측정
+  function measureSharpness(region, fullCorners) {
+    if (!state.cvReady || typeof cv === 'undefined') return 0;
+    const maxDim = 480;
+    const scale = Math.min(1, maxDim / Math.max(region.srcW, region.srcH));
+    const w = Math.max(1, Math.round(region.srcW * scale));
+    const h = Math.max(1, Math.round(region.srcH * scale));
+    if (workCanvas.width !== w || workCanvas.height !== h) {
+      workCanvas.width = w;
+      workCanvas.height = h;
+    }
+    workCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    const m = cv.imread(workCanvas);
+    try {
+      const local = fullCorners.map((p) => ({ x: (p.x - region.srcX) * scale, y: (p.y - region.srcY) * scale }));
+      return window.DocScanEngine.computeSharpnessScore(cv, m, local);
+    } finally {
+      m.delete();
+    }
+  }
+
+  /**
+   * 검출 결과(영상 전체 좌표) 공통 처리: 추적·잠금·안내 문구·자동 촬영.
+   * info.clippedCorners: 화면 가장자리에 붙은 모서리 수, info.reason: 게이트 거부 이유
+   */
+  function applyDetection(tracker, fullCorners, region, info) {
+    const tracked = tracker.update(fullCorners, video.videoWidth, video.videoHeight);
+    const isLocked = Boolean(tracked.isLocked);
+    const clipped = fullCorners ? info.clippedCorners || 0 : 0;
+    // 한 번만 잡힌 사각형은 보여 주지 않는다 (엉뚱한 사각형 깜빡임 방지)
+    const show = tracked.corners && (isLocked || tracker.seenCount >= 2);
+
+    state.targetCorners = show ? tracked.corners.map((p) => ({ x: p.x, y: p.y })) : null;
+    state.isLocked = Boolean(show && isLocked);
+    state.stableRatio = show ? tracked.stableRatio : 0;
+    state.trackerState = show ? (isLocked ? 'locked' : 'tracking') : 'searching';
+    state.lastClipped = clipped;
+
+    if (!show) {
+      shutterBtn.classList.remove('ready');
+      if (info.reason === 'clipped') {
+        setHintState('searching', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요');
+      } else {
+        setHintState(
+          'searching',
+          state.splitBook ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요' : '문서를 찾는 중 · 네 모서리가 보이게 비춰 주세요'
+        );
+      }
+      return;
+    }
+
+    shutterBtn.classList.add('ready');
+    if (clipped > 0) {
+      setHintState('tracking', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요');
+      return;
+    }
+
+    let isSharpEnough = true;
+    if (isLocked && state.autoCapture) {
+      try {
+        state.lastSharpness = measureSharpness(region, tracked.corners);
+      } catch (_) {
+        state.lastSharpness = 0;
+      }
+      isSharpEnough = state.lastSharpness >= 18;
+    }
+
+    if (isLocked) {
+      setHintState(
+        'locked',
+        state.autoCapture
+          ? isSharpEnough
+            ? '잠금됨 · 자동 무음 촬영!'
+            : '잠금됨 · 초점 맞추는 중...'
+          : '잠금됨 · 버튼을 눌러 무음 촬영'
+      );
+    } else {
+      setHintState(
+        'tracking',
+        state.autoCapture ? '테두리 맞추는 중 · 잠시 고정하면 잠금' : '문서 인식됨 · 버튼을 눌러 무음 촬영'
+      );
+    }
+
+    if (state.autoCapture && isLocked && isSharpEnough && state.cvReady && !state.capturing) {
+      const now = Date.now();
+      if (now - state.lastAutoCaptureAt > 2400) {
+        state.lastAutoCaptureAt = now;
+        captureFromVideo();
+      }
+    }
+  }
+
+  const paperCanvas = document.createElement('canvas');
+  const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
+  // 보이는 영역을 320px로 줄여 그린 뒤, region 좌표(local)의 사각형을 고전 점수기로 채점한다.
+  function scorePaperOnRegion(region, local) {
+    const scale = Math.min(1, 320 / Math.max(region.srcW, region.srcH));
+    const w = Math.max(1, Math.round(region.srcW * scale));
+    const h = Math.max(1, Math.round(region.srcH * scale));
+    if (paperCanvas.width !== w || paperCanvas.height !== h) {
+      paperCanvas.width = w;
+      paperCanvas.height = h;
+    }
+    paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    const m = cv.imread(paperCanvas);
+    try {
+      return window.DocScanEngine.scoreQuadOnMat(cv, m, local.map((p) => ({ x: p.x * scale, y: p.y * scale })));
+    } finally {
+      m.delete();
+    }
+  }
+
+  function handleMlResult(msg, region) {
+    if (!state.cameraReady || editorModal.classList.contains('show')) return;
+    let fullCorners = null;
+    let gate = { ok: false, reason: 'shape', clippedCorners: 0 };
+    if (msg.coords && msg.coords.length === 8) {
+      const local = [0, 1, 2, 3].map((i) => ({ x: msg.coords[i * 2] * region.srcW, y: msg.coords[i * 2 + 1] * region.srcH }));
+      gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
+      if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
+        // 앙상블: 고전 종이 점수로 다시 확인 (모니터 화면 차단)
+        const paper = scorePaperOnRegion(region, local);
+        state.lastPaperScore = paper;
+        if (paper < window.DocScanEngine.ML_PAPER_MIN) gate = { ok: false, reason: 'not_paper', clippedCorners: gate.clippedCorners };
+      }
+      if (gate.ok) fullCorners = local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY }));
+    }
+    state.lastMlProb = msg.prob;
+    state.lastGateReason = gate.reason;
+    applyDetection(state.mlTracker, fullCorners, region, gate);
+  }
+
+  function runMlStep(region) {
+    if (ml.busy) return;
+    mlCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, ML_INPUT, ML_INPUT);
+    const img = mlCtx.getImageData(0, 0, ML_INPUT, ML_INPUT);
+    ml.reqId += 1;
+    ml.busy = true;
+    ml.pending = { id: ml.reqId, region: { ...region } };
+    ml.worker.postMessage({ type: 'infer', id: ml.reqId, pixels: img.data.buffer }, [img.data.buffer]);
+  }
+
+  function runClassicStep(region) {
+    const maxDim = 480;
+    const scale = Math.min(1, maxDim / Math.max(region.srcW, region.srcH));
+    const w = Math.max(1, Math.round(region.srcW * scale));
+    const h = Math.max(1, Math.round(region.srcH * scale));
+    if (workCanvas.width !== w || workCanvas.height !== h) {
+      workCanvas.width = w;
+      workCanvas.height = h;
+    }
+    workCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    let srcMat = null;
+    try {
+      srcMat = cv.imread(workCanvas);
+      const prevSmall = state.tracker.current
+        ? state.tracker.current.map((p) => ({ x: (p.x - region.srcX) * scale, y: (p.y - region.srcY) * scale }))
+        : null;
+      const res = window.DocScanEngine.detectCornersFromMat(cv, srcMat, {
+        detectMaxDim: maxDim,
+        prevCorners: prevSmall,
+      });
+      const fullCorners = res.corners
+        ? res.corners.map((p) => ({ x: p.x / scale + region.srcX, y: p.y / scale + region.srcY }))
+        : null;
+      let clippedCorners = 0;
+      if (res.corners) {
+        const mx = w * 0.015;
+        const my = h * 0.015;
+        for (const p of res.corners) {
+          if (p.x <= mx || p.y <= my || p.x >= w - 1 - mx || p.y >= h - 1 - my) clippedCorners += 1;
+        }
+      }
+      applyDetection(state.tracker, fullCorners, region, { clippedCorners, reason: null });
+    } finally {
+      if (srcMat) srcMat.delete();
+    }
+  }
+
   let detectTimer = null;
   function startDetectionLoop() {
     if (detectTimer) clearInterval(detectTimer);
     startOverlayRenderLoop();
+    // ML은 1개씩만 보낸다(이전 결과가 와야 다음 프레임). 66ms 간격 = 최대 15fps.
     detectTimer = setInterval(() => {
-      if (!state.cameraReady || !state.cvReady || editorModal.classList.contains('show')) return;
+      if (!state.cameraReady || editorModal.classList.contains('show')) return;
       if (video.readyState < 2 || !video.videoWidth) return;
-
-      const maxDim = 480;
-      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-      const w = Math.max(1, Math.round(video.videoWidth * scale));
-      const h = Math.max(1, Math.round(video.videoHeight * scale));
-      if (workCanvas.width !== w || workCanvas.height !== h) {
-        workCanvas.width = w;
-        workCanvas.height = h;
-      }
-      workCtx.drawImage(video, 0, 0, w, h);
-
-      let srcMat = null;
+      const region = getVisibleVideoRegion();
+      if (!region.srcW || !region.srcH) return;
       try {
-        srcMat = cv.imread(workCanvas);
-        const prevSmall = state.tracker.current
-          ? state.tracker.current.map((p) => ({ x: p.x * scale, y: p.y * scale }))
-          : null;
-        const res = window.DocScanEngine.detectCornersFromMat(cv, srcMat, {
-          detectMaxDim: maxDim,
-          jscanifyClass: window.jscanify,
-          prevCorners: prevSmall,
-        });
-        const fullCorners = res.corners
-          ? res.corners.map((p) => ({ x: p.x / scale, y: p.y / scale }))
-          : null;
-        const tracked = state.tracker.update(fullCorners, video.videoWidth, video.videoHeight);
-        const stableRatio = tracked.stableRatio ?? tracked.stableCount / state.tracker.stableFramesRequired;
-        const isLocked = Boolean(tracked.isLocked ?? tracked.isStable);
-
-        state.targetCorners = tracked.corners
-          ? tracked.corners.map((p) => ({ x: p.x, y: p.y }))
-          : null;
-        state.isLocked = isLocked;
-        state.stableRatio = stableRatio;
-        state.trackerState = tracked.state || (tracked.corners ? (isLocked ? 'locked' : 'tracking') : 'searching');
-
-        if (tracked.corners) {
-          shutterBtn.classList.add('ready');
-          const sharpCorners = res.corners || tracked.corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-          const sharpScore = window.DocScanEngine.computeSharpnessScore(cv, srcMat, sharpCorners);
-          state.lastSharpness = sharpScore;
-          const isSharpEnough = sharpScore >= 18;
-
-          if (isLocked) {
-            setHintState(
-              'locked',
-              state.autoCapture
-                ? isSharpEnough
-                  ? '잠금됨 · 자동 무음 촬영!'
-                  : '잠금됨 · 초점 맞추는 중...'
-                : '잠금됨 · 버튼을 눌러 무음 촬영'
-            );
-          } else {
-            setHintState(
-              'tracking',
-              state.autoCapture
-                ? '테두리 맞추는 중 · 잠시 고정하면 잠금'
-                : '문서 인식됨 · 버튼을 눌러 무음 촬영'
-            );
-          }
-
-          if (state.autoCapture && isLocked && isSharpEnough && !state.capturing) {
-            const now = Date.now();
-            if (now - state.lastAutoCaptureAt > 2400) {
-              state.lastAutoCaptureAt = now;
-              captureFromVideo();
-            }
-          }
+        if (ml.ready) runMlStep(region);
+        else if (state.cvReady && !state._classicTick) {
+          // ML 모델을 받는 중이거나 실패했을 때만 고전 방식으로 폴백한다.
+          // 고전 방식은 무거우므로 약 130ms 간격 (두 번에 한 번 건너뜀)
+          state._classicTick = true;
+          runClassicStep(region);
         } else {
-          shutterBtn.classList.remove('ready');
-          setHintState(
-            'searching',
-            state.splitBook
-              ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요'
-              : '문서 네 모서리가 보이게 비춰 주세요'
-          );
+          state._classicTick = false;
         }
       } catch (_) {
-      } finally {
-        if (srcMat) srcMat.delete();
+        ml.busy = false;
       }
-    }, 100);
+    }, 66);
   }
 
   async function captureSharpestFrame(corners, sampleCount, intervalMs) {
@@ -655,9 +902,8 @@
     state.capturing = true;
     shutterBtn.disabled = true;
     try {
-      let corners = state.tracker.current
-        ? state.tracker.current.map((p) => ({ x: p.x, y: p.y }))
-        : null;
+      const tr = activeTracker();
+      let corners = tr.current && state.targetCorners ? tr.current.map((p) => ({ x: p.x, y: p.y })) : null;
 
       const picked = await captureSharpestFrame(corners, 4, 55);
       const fullCanvas = picked.canvas;
@@ -1247,8 +1493,7 @@
     function markReady() {
       if (state.cvReady) return;
       state.cvReady = true;
-      cvStatus.textContent = '준비됨 · v4';
-      cvStatus.classList.add('ok');
+      updateEngineStatus();
       if (state.cameraReady) {
         setHintState(
           'searching',
@@ -1328,7 +1573,7 @@
     state.autoCapture = !state.autoCapture;
     autoBtn.classList.toggle('active', state.autoCapture);
     autoBtn.textContent = state.autoCapture ? '자동 ON' : '자동 OFF';
-    state.tracker.reset();
+    resetTrackers();
     state.targetCorners = null;
     state.displayCorners = null;
     state.isLocked = false;
@@ -1457,7 +1702,17 @@
       videoHeight: video.videoHeight,
       trackerState: state.trackerState,
       isLocked: state.isLocked,
-      stableCount: state.tracker.stableCount,
+      stableCount: activeTracker().stableCount,
+      mlReady: ml.ready,
+      mlFailed: ml.failed,
+      mlLoadMs: ml.loadMs,
+      mlLastMs: ml.lastMs,
+      mlLastProb: state.lastMlProb,
+      lastClipped: state.lastClipped,
+      lastPaperScore: state.lastPaperScore,
+      lastGateReason: state.lastGateReason,
+      targetCorners: state.targetCorners,
+      visibleRegion: getVisibleVideoRegion(),
       editorOpen: editorModal.classList.contains('show'),
       editPageId: state.editPageId,
       editHasRaw: state.editHasRaw,
@@ -1467,5 +1722,11 @@
 
   restoreStoredPages();
   waitForOpenCV();
+  initMlDetector();
+  if (!ml.failed) {
+    let cachedBefore = false;
+    try { cachedBefore = localStorage.getItem('docscan-ml-ready') === '1'; } catch (_) {}
+    if (!cachedBefore) showToast('첫 실행은 인식 모델(약 3MB)을 내려받느라 몇 초 걸려요');
+  }
   startCamera();
 })();

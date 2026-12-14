@@ -13,3 +13,5 @@
 - jscanify (MIT)
 - Tesseract.js & tessdata (Apache-2.0)
 - pdf-lib (MIT)
+- DocCornerNet LEAN 문서 코너 모델 (scanic-ml 0.2.0, MIT) — `models/LICENSE.txt`
+- ONNX Runtime Web 1.23.2 및 scanic-ml 최소 WASM 빌드 (MIT) — `lib/ort/LICENSE.txt`

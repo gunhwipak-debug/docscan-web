@@ -329,7 +329,8 @@
     const frameArea = imgW * imgH;
 
     try {
-      cv.findContours(binaryMat, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+      // v5: RETR_LIST로 바깥 윤곽선 안쪽 경계(겹친 용지 위 맨 위 문서, 인접 종이와 닿은 문서)도 후보로 만든다.
+      cv.findContours(binaryMat, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
       const items = [];
       for (let i = 0; i < contours.size(); i += 1) {
         const c = contours.get(i);
@@ -341,7 +342,7 @@
       }
       items.sort((a, b) => b.area - a.area);
 
-      const maxCheck = Math.min(items.length, 4);
+      const maxCheck = Math.min(items.length, 8);
       for (let k = 0; k < maxCheck; k += 1) {
         const contour = contours.get(items[k].idx);
         const peri = cv.arcLength(contour, true);
@@ -624,6 +625,57 @@
    * 종합 점수화해 책상·빛반사·잘린 화면 오탐을 억제하고, options.prevCorners가 있으면 추적 연속성을 반영한다.
    * 반환값: { corners: [TL, TR, BR, BL], method, score, elapsedMs } 또는 { corners: null, ... }
    */
+  /**
+   * v5 앙상블 검증: ML 사각형(srcMat 좌표)을 고전 점수기(종이 밝기·저채도·4변 경계 대비)로 다시 채점한다.
+   * 모니터 화면처럼 ML이 문서로 착각한 사각형을 거르는 데 쓴다. 반환: 점수 (-1 = 거부)
+   */
+  function scoreQuadOnMat(cv, srcMat, quad, options) {
+    const opts = options || {};
+    const maxDim = opts.maxDim || 320;
+    const origW = srcMat.cols;
+    const origH = srcMat.rows;
+    const scale = Math.min(1, maxDim / Math.max(origW, origH));
+    const w = Math.max(1, Math.round(origW * scale));
+    const h = Math.max(1, Math.round(origH * scale));
+    const small = new cv.Mat();
+    const gray = new cv.Mat();
+    try {
+      if (scale < 1) cv.resize(srcMat, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+      else srcMat.copyTo(small);
+      const channels = small.channels();
+      if (channels === 4) cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+      else if (channels === 3) cv.cvtColor(small, gray, cv.COLOR_RGB2GRAY);
+      else small.copyTo(gray);
+      let whiteData = null;
+      if (channels >= 3) {
+        const sData = small.data;
+        whiteData = new Uint8Array(w * h);
+        for (let i = 0, p = 0; i < w * h; i += 1, p += channels) {
+          const r = sData[p];
+          const g = sData[p + 1];
+          const b = sData[p + 2];
+          const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const v = mn - (mx - mn) * 0.55;
+          whiteData[i] = v > 0 ? (v > 255 ? 255 : v | 0) : 0;
+        }
+      }
+      const q = quad.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+      return scoreCandidateQuad(q, {
+        w,
+        h,
+        grayData: gray.data,
+        whiteData,
+        rgbData: channels >= 3 ? small.data : null,
+        channels,
+        prevCorners: null,
+      });
+    } finally {
+      small.delete();
+      gray.delete();
+    }
+  }
+
   function detectCornersFromMat(cv, srcMat, options) {
     const opts = options || {};
     const maxDim = opts.detectMaxDim || 480;
@@ -645,7 +697,8 @@
     const gray = new cv.Mat();
     const closed = new cv.Mat();
     const blurred = new cv.Mat();
-    const kernelClose = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(7, 7));
+    // v5: 7x7x2 닫힘은 좁은 틈을 메워 인접 종이를 병합했다. 3x3x1로 줄인다.
+    const kernelClose = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
     const kernelOpenMed = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(13, 13));
     const kernelOpenSm = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(9, 9));
     const kernelDilate = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
@@ -690,7 +743,7 @@
 
         whiteClosed = new cv.Mat();
         whiteBlurred = new cv.Mat();
-        cv.morphologyEx(whiteMat, whiteClosed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 2);
+        cv.morphologyEx(whiteMat, whiteClosed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 1);
         cv.GaussianBlur(whiteClosed, whiteBlurred, new cv.Size(5, 5), 0);
 
         const wOtsu = new cv.Mat();
@@ -715,7 +768,7 @@
       }
 
       // 2) 회색조 Otsu + 열림 (유색 용지·어두운 배경 대응)
-      cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 2);
+      cv.morphologyEx(gray, closed, cv.MORPH_CLOSE, kernelClose, new cv.Point(-1, -1), 1);
       cv.GaussianBlur(closed, blurred, new cv.Size(5, 5), 0);
 
       const gOtsu = new cv.Mat();
@@ -1338,7 +1391,90 @@
     }
   }
 
+  /**
+   * v5 ML 코너 검출 결과 검증 게이트.
+   * corners: 입력 영역(w×h) 좌표의 [TL, TR, BR, BL], prob: P(문서 있음).
+   * 반환: { ok, reason, clippedCorners } — reason: 'low_prob' | 'shape' | 'area' | 'clipped' | null
+   * - 'clipped': 2개 이상 모서리가 화면 가장자리에 붙음 (모니터·화면 밖으로 나간 문서)
+   * - ok=true여도 clippedCorners=1이면 문서 일부가 화면 밖일 수 있다(자동 촬영 보류용).
+   */
+  function analyzeMlQuad(corners, w, h, prob, options) {
+    const opts = options || {};
+    const minProb = opts.minProb ?? 0.7;
+    const edgeRatio = opts.edgeRatio ?? 0.015;
+    if (!corners || corners.length !== 4) return { ok: false, reason: 'shape', clippedCorners: 0 };
+    if (!(prob >= minProb)) return { ok: false, reason: 'low_prob', clippedCorners: 0 };
+
+    const mx = Math.max(2, w * edgeRatio);
+    const my = Math.max(2, h * edgeRatio);
+    const onL = (p) => p.x <= mx;
+    const onR = (p) => p.x >= w - 1 - mx;
+    const onT = (p) => p.y <= my;
+    const onB = (p) => p.y >= h - 1 - my;
+    let clippedCorners = 0;
+    for (const p of corners) if (onL(p) || onR(p) || onT(p) || onB(p)) clippedCorners += 1;
+
+    // 볼록성: 네 꼭짓점에서 외적 부호가 같아야 한다.
+    let sign = 0;
+    for (let i = 0; i < 4; i += 1) {
+      const a = corners[i];
+      const b = corners[(i + 1) % 4];
+      const c = corners[(i + 2) % 4];
+      const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+      const s = cross > 0 ? 1 : cross < 0 ? -1 : 0;
+      if (s === 0) return { ok: false, reason: 'shape', clippedCorners };
+      if (sign === 0) sign = s;
+      else if (s !== sign) return { ok: false, reason: 'shape', clippedCorners };
+    }
+    for (let i = 0; i < 4; i += 1) {
+      const prev = corners[(i + 3) % 4];
+      const curr = corners[i];
+      const next = corners[(i + 1) % 4];
+      const v1x = prev.x - curr.x;
+      const v1y = prev.y - curr.y;
+      const v2x = next.x - curr.x;
+      const v2y = next.y - curr.y;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 8 || l2 < 8) return { ok: false, reason: 'shape', clippedCorners };
+      const cos = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      const ang = (Math.acos(Math.max(-1, Math.min(1, cos))) * 180) / Math.PI;
+      if (ang < 50 || ang > 130) return { ok: false, reason: 'shape', clippedCorners };
+    }
+    const wTop = dist(corners[0], corners[1]);
+    const wBot = dist(corners[3], corners[2]);
+    const hL = dist(corners[0], corners[3]);
+    const hR = dist(corners[1], corners[2]);
+    if (Math.min(wTop, wBot) / Math.max(wTop, wBot) < 0.5) return { ok: false, reason: 'shape', clippedCorners };
+    if (Math.min(hL, hR) / Math.max(hL, hR) < 0.5) return { ok: false, reason: 'shape', clippedCorners };
+    const avgW = (wTop + wBot) / 2;
+    const avgH = (hL + hR) / 2;
+    if (Math.max(avgW, avgH) / Math.max(1, Math.min(avgW, avgH)) > 2.8) {
+      return { ok: false, reason: 'shape', clippedCorners };
+    }
+
+    const areaRatio = quadArea(corners) / (w * h);
+    if (areaRatio < 0.1 || areaRatio > 0.92) return { ok: false, reason: 'area', clippedCorners };
+    if (clippedCorners >= 2) return { ok: false, reason: 'clipped', clippedCorners };
+    return { ok: true, reason: null, clippedCorners };
+  }
+
+  // v5 ML 결과용 추적기 설정 (10~15Hz 검출 기준, 정지 후 약 0.5초 안에 잠금)
+  const ML_TRACKER_OPTIONS = {
+    stableThresholdRatio: 0.012,
+    stableFramesRequired: 5,
+    missLimit: 4,
+    switchConfirmFrames: 2,
+  };
+
+  // v5 앙상블 기준: ML 사각형의 고전 종이 점수가 이보다 낮으면 버린다 (모니터 화면 차단)
+  const ML_PAPER_MIN = 0.75;
+
   return {
+    ML_TRACKER_OPTIONS,
+    ML_PAPER_MIN,
+    analyzeMlQuad,
+    scoreQuadOnMat,
     orderCorners,
     quadArea,
     quadIoU,

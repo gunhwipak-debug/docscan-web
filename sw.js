@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docscan-standalone-v4';
+const CACHE_NAME = 'docscan-standalone-v5';
 const CORE_SHELL = [
   './',
   './index.html',
@@ -8,6 +8,12 @@ const CORE_SHELL = [
   './js/store.js',
   './js/ocr-browser.js',
   './js/app.js',
+  './js/ml-infer.mjs',
+  './js/ml-worker.mjs',
+  './lib/ort/ort.wasm.min.mjs',
+  './lib/ort/ort-wasm-simd-threaded.mjs',
+  './lib/ort/ort-wasm-simd-threaded.wasm',
+  './models/doccornernet_lean.ort',
   './lib/jscanify.js',
   './lib/opencv.js',
   './manifest.json',
@@ -33,7 +39,7 @@ self.addEventListener('activate', (event) => {
 });
 
 function isHeavyStaticLib(pathname) {
-  return pathname.includes('/lib/') || pathname.includes('/tessdata/');
+  return pathname.includes('/lib/') || pathname.includes('/tessdata/') || pathname.includes('/models/');
 }
 
 self.addEventListener('fetch', (event) => {
@@ -41,7 +47,7 @@ self.addEventListener('fetch', (event) => {
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin !== self.location.origin) return;
 
-  // 대용량 정적 라이브러리(opencv.js, tesseract, tessdata)는 캐시 우선(오프라인 속도)
+  // 대용량 정적 라이브러리(opencv.js, tesseract, tessdata, ML 모델·런타임)는 캐시 우선(오프라인 속도)
   if (isHeavyStaticLib(reqUrl.pathname)) {
     event.respondWith(
       caches.match(event.request).then((cached) => {
