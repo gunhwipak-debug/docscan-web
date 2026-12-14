@@ -251,7 +251,7 @@
    */
   function warpFromMat(cv, srcMat, corners, options) {
     const opts = options || {};
-    const maxOutputDim = opts.maxOutputDim || 2000;
+    const maxOutputDim = opts.maxOutputDim || 3600;
     const ordered = orderCorners(corners);
     if (!ordered) {
       throw new Error('유효한 4개 꼭짓점이 필요합니다.');
@@ -289,12 +289,13 @@
     const dst = new cv.Mat();
 
     try {
+      // INTER_CUBIC: 작은 글자 획 번짐을 최소화하는 고화질 보간
       cv.warpPerspective(
         srcMat,
         dst,
         M,
         new cv.Size(outW, outH),
-        cv.INTER_LINEAR,
+        cv.INTER_CUBIC,
         cv.BORDER_REPLICATE,
         new cv.Scalar()
       );
@@ -307,27 +308,131 @@
   }
 
   /**
-   * 조명 균일화 + 대비 보정 (color | document | bw)
-   * 입력 Mat을 직접 보정한 새 RGBA Mat을 반환한다. 호출자가 반환된 Mat을 .delete() 해야 한다.
+   * 프레임 선명도 점수 (라플라시안 분산, 높을수록 초점이 잘 맞고 흔들림이 적음).
+   * corners가 주어지면 문서 내부 영역 위주로 계산한다.
+   */
+  function computeSharpnessScore(cv, srcMat, corners) {
+    const origW = srcMat.cols;
+    const origH = srcMat.rows;
+    let rx = Math.round(origW * 0.15);
+    let ry = Math.round(origH * 0.15);
+    let rw = Math.round(origW * 0.70);
+    let rh = Math.round(origH * 0.70);
+
+    if (corners && corners.length === 4) {
+      const xs = corners.map((p) => p.x);
+      const ys = corners.map((p) => p.y);
+      const minX = Math.max(0, Math.floor(Math.min(...xs)));
+      const maxX = Math.min(origW - 1, Math.ceil(Math.max(...xs)));
+      const minY = Math.max(0, Math.floor(Math.min(...ys)));
+      const maxY = Math.min(origH - 1, Math.ceil(Math.max(...ys)));
+      const bw = maxX - minX;
+      const bh = maxY - minY;
+      if (bw >= 60 && bh >= 60) {
+        // 테두리 여백 10% 안쪽만 측정해 배경 책상 질감의 영향을 줄임
+        rx = minX + Math.round(bw * 0.1);
+        ry = minY + Math.round(bh * 0.1);
+        rw = Math.max(32, Math.round(bw * 0.8));
+        rh = Math.max(32, Math.round(bh * 0.8));
+      }
+    }
+
+    const roi = srcMat.roi(new cv.Rect(rx, ry, Math.min(rw, origW - rx), Math.min(rh, origH - ry)));
+    const small = new cv.Mat();
+    const gray = new cv.Mat();
+    const lap = new cv.Mat();
+    const mean = new cv.Mat();
+    const stddev = new cv.Mat();
+
+    try {
+      // 고정 기준 폭(640px)으로 리사이즈해 해상도에 무관하게 일관된 선명도 비교
+      const targetMax = 640;
+      const sc = Math.min(1, targetMax / Math.max(roi.cols, roi.rows));
+      if (sc < 1) {
+        cv.resize(
+          roi,
+          small,
+          new cv.Size(Math.max(16, Math.round(roi.cols * sc)), Math.max(16, Math.round(roi.rows * sc))),
+          0,
+          0,
+          cv.INTER_AREA
+        );
+      } else {
+        roi.copyTo(small);
+      }
+
+      if (small.channels() === 4) cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+      else if (small.channels() === 3) cv.cvtColor(small, gray, cv.COLOR_RGB2GRAY);
+      else small.copyTo(gray);
+
+      cv.Laplacian(gray, lap, cv.CV_64F);
+      cv.meanStdDev(lap, mean, stddev);
+      const sd = stddev.data64F[0];
+      return sd * sd;
+    } finally {
+      roi.delete();
+      small.delete();
+      gray.delete();
+      lap.delete();
+      mean.delete();
+      stddev.delete();
+    }
+  }
+
+  /**
+   * 약한 언샤프 마스크(Unsharp Mask): 작은 글자 획을 또렷하게 하되 테두리 거칠어짐(halo)을 억제한다.
+   */
+  function applyUnsharpMask(cv, rgbMat, amount, sigma) {
+    const a = amount ?? 0.45;
+    const s = sigma ?? 1.05;
+    const blurred = new cv.Mat();
+    const sharpened = new cv.Mat();
+    try {
+      cv.GaussianBlur(rgbMat, blurred, new cv.Size(0, 0), s, s, cv.BORDER_REPLICATE);
+      cv.addWeighted(rgbMat, 1.0 + a, blurred, -a, 0, sharpened);
+      return sharpened;
+    } finally {
+      blurred.delete();
+    }
+  }
+
+  /**
+   * 조명 균일화 + 대비 보정 + 약한 선명화 (original | document | color | bw)
+   * 입력 Mat을 보정한 새 RGBA Mat을 반환한다. 호출자가 반환된 Mat을 .delete() 해야 한다.
    */
   function enhanceMat(cv, srcMat, mode) {
     const m = mode || 'document';
     const out = new cv.Mat();
 
+    // 'original' 모드: 필터·명암 보정 없이 원근 자르기 결과 그대로 반환 (사진 느낌 그대로)
+    if (m === 'original') {
+      if (srcMat.channels() === 4) {
+        srcMat.copyTo(out);
+      } else if (srcMat.channels() === 3) {
+        cv.cvtColor(srcMat, out, cv.COLOR_RGB2RGBA);
+      } else {
+        cv.cvtColor(srcMat, out, cv.COLOR_GRAY2RGBA);
+      }
+      return out;
+    }
+
     if (m === 'color') {
-      // 가벼운 명암 보정 (색감 유지)
+      // 자연스러운 색감 유지 + 가벼운 대비 + 약한 언샤프 마스크
       const rgb = new cv.Mat();
+      let sharp = null;
       try {
         if (srcMat.channels() === 4) {
           cv.cvtColor(srcMat, rgb, cv.COLOR_RGBA2RGB);
         } else {
           srcMat.copyTo(rgb);
         }
-        rgb.convertTo(rgb, -1, 1.08, 6);
-        cv.cvtColor(rgb, out, cv.COLOR_RGB2RGBA);
+        rgb.convertTo(rgb, -1, 1.05, 2);
+        sharp = applyUnsharpMask(cv, rgb, 0.35, 1.0);
+        cv.cvtColor(sharp, out, cv.COLOR_RGB2RGBA);
         return out;
       } finally {
         rgb.delete();
+        if (sharp) sharp.delete();
       }
     }
 
@@ -347,10 +452,10 @@
         cv.cvtColor(srcMat, rgb, cv.COLOR_GRAY2RGB);
       }
 
-      const bgScale = Math.min(1, 200 / Math.max(rgb.cols, rgb.rows));
+      const bgScale = Math.min(1, 180 / Math.max(rgb.cols, rgb.rows));
       const bwW = Math.max(8, Math.round(rgb.cols * bgScale));
       const bwH = Math.max(8, Math.round(rgb.rows * bgScale));
-      const kSize = new cv.Size(15, 15);
+      const kSize = new cv.Size(21, 21);
       const kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, kSize);
 
       try {
@@ -358,10 +463,9 @@
           cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
           cv.resize(gray, bgSmall, new cv.Size(bwW, bwH), 0, 0, cv.INTER_AREA);
           cv.morphologyEx(bgSmall, bgSmall, cv.MORPH_CLOSE, kernel);
-          cv.GaussianBlur(bgSmall, bgSmall, new cv.Size(15, 15), 0);
+          cv.GaussianBlur(bgSmall, bgSmall, new cv.Size(13, 13), 0);
           cv.resize(bgSmall, bgFull, new cv.Size(gray.cols, gray.rows), 0, 0, cv.INTER_LINEAR);
 
-          // 그림자 나눗셈 정규화: gray / bg * 255
           cv.divide(gray, bgFull, norm, 255, cv.CV_8U);
           const bin = new cv.Mat();
           try {
@@ -381,7 +485,10 @@
           return out;
         }
 
-        // 'document' 모드: 컬러 잉크/도장은 유지하면서 종이 배경 그림자를 하얗게 펴기
+        // 'document' 모드 (개선):
+        // 1) 과한 100% 배경 나눗셈 대신 72% 조명 평탄화 + 28% 원본 블렌딩으로 가는 글자·중간톤 손실 방지
+        // 2) 부드러운 대비 보정(1.12, -16)으로 배경은 깨끗하게, 작은 글자는 또렷하게
+        // 3) 약한 언샤프 마스크(amount=0.45, sigma=1.05)로 글자 획 선명화
         const channels = new cv.MatVector();
         const enhancedChannels = new cv.MatVector();
         try {
@@ -391,28 +498,33 @@
             const chSmall = new cv.Mat();
             const chBg = new cv.Mat();
             const chNorm = new cv.Mat();
+            const chBlend = new cv.Mat();
             try {
               cv.resize(ch, chSmall, new cv.Size(bwW, bwH), 0, 0, cv.INTER_AREA);
               cv.morphologyEx(chSmall, chSmall, cv.MORPH_CLOSE, kernel);
-              cv.GaussianBlur(chSmall, chSmall, new cv.Size(15, 15), 0);
+              cv.GaussianBlur(chSmall, chSmall, new cv.Size(13, 13), 0);
               cv.resize(chSmall, chBg, new cv.Size(ch.cols, ch.rows), 0, 0, cv.INTER_LINEAR);
               cv.divide(ch, chBg, chNorm, 255, cv.CV_8U);
-              // 종이 밝은 영역을 깔끔한 흰색으로 끌어올리고 글자는 더 진하게
-              chNorm.convertTo(chNorm, -1, 1.18, -22);
-              enhancedChannels.push_back(chNorm);
+              cv.addWeighted(chNorm, 0.72, ch, 0.28, 0, chBlend);
+              chBlend.convertTo(chBlend, -1, 1.12, -16);
+              enhancedChannels.push_back(chBlend);
             } finally {
               ch.delete();
               chSmall.delete();
               chBg.delete();
               chNorm.delete();
+              chBlend.delete();
             }
           }
           const merged = new cv.Mat();
+          let sharp = null;
           try {
             cv.merge(enhancedChannels, merged);
-            cv.cvtColor(merged, out, cv.COLOR_RGB2RGBA);
+            sharp = applyUnsharpMask(cv, merged, 0.45, 1.05);
+            cv.cvtColor(sharp, out, cv.COLOR_RGB2RGBA);
           } finally {
             merged.delete();
+            if (sharp) sharp.delete();
           }
         } finally {
           channels.delete();
@@ -513,6 +625,8 @@
     isValidQuad,
     detectCornersFromMat,
     warpFromMat,
+    computeSharpnessScore,
+    applyUnsharpMask,
     enhanceMat,
     CornerTracker,
   };

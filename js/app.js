@@ -8,11 +8,13 @@
   const hintBanner = document.getElementById('hintBanner');
   const toastEl = document.getElementById('toast');
   const cvStatus = document.getElementById('cvStatus');
+  const resPill = document.getElementById('resPill');
   const clearBtn = document.getElementById('clearBtn');
   const thumbStrip = document.getElementById('thumbStrip');
   const shutterBtn = document.getElementById('shutterBtn');
   const continuousBtn = document.getElementById('continuousBtn');
   const autoBtn = document.getElementById('autoBtn');
+  const hqBtn = document.getElementById('hqBtn');
   const ocrBtn = document.getElementById('ocrBtn');
   const splitBookBtn = document.getElementById('splitBookBtn');
   const importBtn = document.getElementById('importBtn');
@@ -40,8 +42,9 @@
   const state = {
     cvReady: false,
     cameraReady: false,
-    filterMode: 'document', // document | color | bw
+    filterMode: 'document', // original | document | color | bw
     exportFormat: 'pdf',    // pdf | jpg
+    highQuality: true,      // 기본 ON: maxOutputDim 3600 + JPEG 0.94 (표준: 2000 + 0.86)
     ocrEnabled: false,      // PDF 저장 시 온디바이스 한·영 OCR 포함 여부
     continuous: true,       // 기본 ON: 찍자마자 보정해 보관함에 추가
     autoCapture: true,      // 기본 ON: 문서에 비추고 멈추면 자동 무음 촬영
@@ -49,6 +52,7 @@
     capturing: false,
     saving: false,
     lastAutoCaptureAt: 0,
+    lastSharpness: 0,
     pages: [],              // [{ id, blob, thumbUrl, width, height }]
     pendingShareFiles: null,
     tracker: new window.DocScanEngine.CornerTracker({
@@ -193,6 +197,8 @@
 
   async function processScanToBlobs(sourceCanvas, corners, filterMode) {
     let outCanvas = sourceCanvas;
+    const maxOutputDim = state.highQuality ? 3600 : 2000;
+    const jpegQuality = state.highQuality ? 0.94 : 0.86;
 
     if (state.cvReady && typeof cv !== 'undefined') {
       const srcMat = cv.imread(sourceCanvas);
@@ -208,7 +214,7 @@
                 { x: sourceCanvas.width - 1, y: sourceCanvas.height - 1 },
                 { x: 0, y: sourceCanvas.height - 1 },
               ];
-        warped = window.DocScanEngine.warpFromMat(cv, srcMat, useCorners, { maxOutputDim: 2000 });
+        warped = window.DocScanEngine.warpFromMat(cv, srcMat, useCorners, { maxOutputDim });
         enhanced = window.DocScanEngine.enhanceMat(cv, warped, filterMode);
 
         outCanvas = document.createElement('canvas');
@@ -225,7 +231,7 @@
     const canvases = state.splitBook ? splitCanvasSpread(outCanvas) : [outCanvas];
     const results = [];
     for (const c of canvases) {
-      const blob = await canvasToJpegBlob(c, 0.88);
+      const blob = await canvasToJpegBlob(c, jpegQuality);
       results.push({ blob, width: c.width, height: c.height });
     }
     return results;
@@ -364,24 +370,29 @@
 
         if (tracked.corners) {
           shutterBtn.classList.add('ready');
+          const sharpScore = window.DocScanEngine.computeSharpnessScore(cv, srcMat, res.corners);
+          state.lastSharpness = sharpScore;
+          const isSharpEnough = sharpScore >= 18;
           hintBanner.textContent = state.autoCapture
             ? tracked.isStable
-              ? '자동 무음 촬영!'
+              ? isSharpEnough
+                ? '초점 확인 · 자동 무음 촬영!'
+                : '초점 맞추는 중... 잠시 고정해 주세요'
               : '문서 인식됨 · 잠시 멈추면 자동 촬영'
             : '문서 인식됨 · 버튼을 눌러 무음 촬영';
+
+          if (state.autoCapture && tracked.isStable && isSharpEnough && !state.capturing) {
+            const now = Date.now();
+            if (now - state.lastAutoCaptureAt > 2400) {
+              state.lastAutoCaptureAt = now;
+              captureFromVideo();
+            }
+          }
         } else {
           shutterBtn.classList.remove('ready');
           hintBanner.textContent = state.splitBook
             ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요'
             : '문서 네 모서리가 보이게 비춰 주세요';
-        }
-
-        if (state.autoCapture && tracked.isStable && !state.capturing) {
-          const now = Date.now();
-          if (now - state.lastAutoCaptureAt > 2400) {
-            state.lastAutoCaptureAt = now;
-            captureFromVideo();
-          }
         }
       } catch (_) {
       } finally {
@@ -390,20 +401,57 @@
     }, 100);
   }
 
+  /**
+   * 짧은 순간(약 165ms)에 여러 프레임을 모아 라플라시안 분산이 가장 높은(초점이 가장 선명한) 1장을 고른다.
+   */
+  async function captureSharpestFrame(corners, sampleCount, intervalMs) {
+    const count = sampleCount || 4;
+    const gap = intervalMs || 55;
+    let bestCanvas = null;
+    let bestScore = -1;
+
+    for (let i = 0; i < count; i += 1) {
+      if (i > 0) {
+        await new Promise((r) => setTimeout(r, gap));
+      }
+      if (!video.videoWidth || !video.videoHeight) continue;
+      const c = document.createElement('canvas');
+      c.width = video.videoWidth;
+      c.height = video.videoHeight;
+      c.getContext('2d').drawImage(video, 0, 0);
+
+      let score = 0;
+      if (state.cvReady && typeof cv !== 'undefined') {
+        const m = cv.imread(c);
+        try {
+          score = window.DocScanEngine.computeSharpnessScore(cv, m, corners);
+        } finally {
+          m.delete();
+        }
+      }
+      if (!bestCanvas || score > bestScore) {
+        bestCanvas = c;
+        bestScore = score;
+      }
+    }
+    return { canvas: bestCanvas, score: bestScore };
+  }
+
   async function captureFromVideo() {
     if (!state.cameraReady || !video.videoWidth || state.capturing) return;
     state.capturing = true;
     try {
-      triggerSilentFeedback();
-
-      const fullCanvas = document.createElement('canvas');
-      fullCanvas.width = video.videoWidth;
-      fullCanvas.height = video.videoHeight;
-      fullCanvas.getContext('2d').drawImage(video, 0, 0);
-
       let corners = state.tracker.current
         ? state.tracker.current.map((p) => ({ x: p.x, y: p.y }))
         : null;
+
+      // 4프레임 버스트 중 가장 선명한 1장 선택 (미세 손떨림·초점 헌팅 방지)
+      const picked = await captureSharpestFrame(corners, 4, 55);
+      const fullCanvas = picked.canvas;
+      if (!fullCanvas) return;
+
+      triggerSilentFeedback();
+
       if (!corners && state.cvReady) {
         const m = cv.imread(fullCanvas);
         try {
@@ -674,6 +722,15 @@
     state.cameraReady = false;
   }
 
+  function updateResPill() {
+    if (!resPill) return;
+    if (video.videoWidth && video.videoHeight) {
+      resPill.textContent = `${video.videoWidth}×${video.videoHeight}`;
+    } else {
+      resPill.textContent = '온디바이스';
+    }
+  }
+
   async function attachStream(stream) {
     stopCamera();
     cameraFallback.classList.remove('show');
@@ -683,6 +740,17 @@
     video.srcObject = stream;
     await video.play();
     state.cameraReady = true;
+    updateResPill();
+    // 지원 기기에서 연속 자동 초점 요청
+    try {
+      const track = stream.getVideoTracks && stream.getVideoTracks()[0];
+      if (track && track.getCapabilities && track.applyConstraints) {
+        const caps = track.getCapabilities();
+        if (caps.focusMode && caps.focusMode.includes('continuous')) {
+          await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+        }
+      }
+    } catch (_) {}
     hintBanner.textContent = state.cvReady
       ? '문서를 비추면 자동으로 무음 촬영합니다'
       : '문서 인식 엔진을 불러오는 중...';
@@ -697,24 +765,39 @@
       cameraFallback.classList.add('show');
       return;
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-      });
-      await attachStream(stream);
-    } catch (err) {
-      const isStandalone = Boolean(window.navigator.standalone);
-      fallbackReason.textContent = isStandalone
-        ? `홈 화면 앱에서 카메라를 열지 못했습니다(${err.message}). Safari 탭에서 열어 보거나 [카메라 다시 열기]를 눌러 주세요.`
-        : `카메라 권한 오류(${err.message}). Safari 카메라 권한을 허용하거나 [사진 불러오기]를 사용해 주세요.`;
-      cameraFallback.classList.add('show');
+    // iPhone 후면 카메라가 낼 수 있는 최대 영상 해상도부터 순차 요청 (4032x3024 -> 4K 3840x2160 -> FHD 1920x1080)
+    const profiles = [
+      { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
+      { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+      { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      { facingMode: { ideal: 'environment' } },
+    ];
+    let lastErr = null;
+    for (const videoConstraint of profiles) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: videoConstraint,
+        });
+        await attachStream(stream);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.name === 'NotAllowedError' || err.name === 'NotFoundError')) {
+          break; // 권한 거부·카메라 없음은 재시도 불필요
+        }
+      }
     }
+    const isStandalone = Boolean(window.navigator.standalone);
+    const msg = lastErr ? lastErr.message : '알 수 없는 오류';
+    fallbackReason.textContent = isStandalone
+      ? `홈 화면 앱에서 카메라를 열지 못했습니다(${msg}). Safari 탭에서 열어 보거나 [카메라 다시 열기]를 눌러 주세요.`
+      : `카메라 권한 오류(${msg}). Safari 카메라 권한을 허용하거나 [사진 불러오기]를 사용해 주세요.`;
+    cameraFallback.classList.add('show');
   }
+
+  video.addEventListener('loadedmetadata', updateResPill);
+  video.addEventListener('resize', updateResPill);
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -808,6 +891,15 @@
     state.tracker.reset();
   });
 
+  if (hqBtn) {
+    hqBtn.addEventListener('click', () => {
+      state.highQuality = !state.highQuality;
+      hqBtn.classList.toggle('active', state.highQuality);
+      hqBtn.textContent = state.highQuality ? '고화질' : '표준';
+      showToast(state.highQuality ? '고화질 모드 (최대 3600px · JPEG 94%)' : '표준 모드 (최대 2000px · 용량 절약)');
+    });
+  }
+
   ocrBtn.addEventListener('click', () => {
     if (state.exportFormat !== 'pdf') return;
     state.ocrEnabled = !state.ocrEnabled;
@@ -890,11 +982,17 @@
   window.__docscanTest = {
     attachStream,
     captureFromVideo,
+    captureSharpestFrame,
     getState: () => ({
       cvReady: state.cvReady,
       cameraReady: state.cameraReady,
       pagesCount: state.pages.length,
       exportFormat: state.exportFormat,
+      filterMode: state.filterMode,
+      highQuality: state.highQuality,
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      lastSharpness: state.lastSharpness,
     }),
   };
 

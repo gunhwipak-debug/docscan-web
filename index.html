@@ -18,7 +18,7 @@
   <header class="topbar">
     <div class="brand">
       <span>docscan</span>
-      <span class="status-pill local-tag">온디바이스</span>
+      <span id="resPill" class="status-pill local-tag">온디바이스</span>
     </div>
     <div style="display:flex;gap:6px;align-items:center;">
       <button id="clearBtn" class="status-pill danger-pill" style="display:none;" type="button">비우기</button>
@@ -60,6 +60,7 @@
   <section class="controls">
     <div class="mode-row">
       <div class="segmented" role="group" aria-label="보정 모드">
+        <button type="button" data-filter="original">원본</button>
         <button type="button" data-filter="document" class="active">문서</button>
         <button type="button" data-filter="color">컬러</button>
         <button type="button" data-filter="bw">흑백</button>
@@ -76,6 +77,7 @@
         <button type="button" data-format="jpg">JPG</button>
       </div>
       <div style="display:flex;gap:5px;">
+        <button id="hqBtn" class="toggle-chip mini active" type="button">고화질</button>
         <button id="ocrBtn" class="toggle-chip mini" type="button">OCR OFF</button>
         <button id="splitBookBtn" class="toggle-chip mini" type="button">양면 OFF</button>
       </div>
@@ -102,6 +104,7 @@
     <header class="topbar">
       <button id="editorCancelBtn" class="btn" type="button">다시 촬영</button>
       <div class="segmented" id="editorFilterGroup">
+        <button type="button" data-editor-filter="original">원본</button>
         <button type="button" data-editor-filter="document" class="active">문서</button>
         <button type="button" data-editor-filter="color">컬러</button>
         <button type="button" data-editor-filter="bw">흑백</button>

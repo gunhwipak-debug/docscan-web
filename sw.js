@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docscan-standalone-v1';
+const CACHE_NAME = 'docscan-standalone-v2';
 const CORE_SHELL = [
   './',
   './index.html',
@@ -32,21 +32,42 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+function isHeavyStaticLib(pathname) {
+  return pathname.includes('/lib/') || pathname.includes('/tessdata/');
+}
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const reqUrl = new URL(event.request.url);
   if (reqUrl.origin !== self.location.origin) return;
 
+  // 대용량 정적 라이브러리(opencv.js, tesseract, tessdata)는 캐시 우선(오프라인 속도)
+  if (isHeavyStaticLib(reqUrl.pathname)) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((resp) => {
+          if (resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+          }
+          return resp;
+        });
+      })
+    );
+    return;
+  }
+
+  // 앱 코드(HTML/CSS/JS)는 네트워크 우선 + 오프라인 시 캐시 폴백 (배포 즉시 갱신 보장)
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((resp) => {
+    fetch(event.request)
+      .then((resp) => {
         if (resp.ok) {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
         }
         return resp;
-      });
-    })
+      })
+      .catch(() => caches.match(event.request))
   );
 });
