@@ -1966,6 +1966,105 @@
     }));
   }
 
+  function validateMlOnFrame(cv, mat, local, prob, frame) {
+    const { srcW, srcH, scale } = frame;
+    const gate = analyzeMlQuad(local, srcW, srcH, prob);
+    if (!gate.ok) return { local: null, gate, paper: null };
+    const scaled = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+    const paper = scoreMlPaperOnMat(cv, mat, scaled, prob, gate.clippedCorners);
+    if (paper.score < ML_PAPER_MIN && !paper.lowContrast) {
+      return { local: null, gate: { ...gate, ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper' }, paper };
+    }
+    if (paper.lowContrast || paper.score < 0.80) {
+      const refined = refineMlTopSheet(cv, mat, scaled).map((p) => ({ x: p.x / scale, y: p.y / scale }));
+      if (analyzeMlQuad(refined, srcW, srcH, prob).ok) local = refined;
+    }
+    return { local, gate, paper };
+  }
+
+  function finishMlFrame(cv, mat, coords, prob, heatmap, frame) {
+    const { srcW, srcH, scale } = frame;
+    const local = coords?.length === 8
+      ? [0, 1, 2, 3].map((i) => ({ x: coords[i * 2] * srcW, y: coords[i * 2 + 1] * srcH }))
+      : null;
+    const primary = validateMlOnFrame(cv, mat, local, prob, frame);
+    if (!primary.local || !heatmap) return primary;
+    try {
+      const corners = decodeDocAlignerHeatmap(cv, heatmap, mat.cols, mat.rows);
+      if (!corners) return primary;
+      const candidate = corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+      const secondary = validateMlOnFrame(cv, mat, candidate, 1, frame);
+      if (!secondary.local) return primary;
+      const blended = combineMlQuads(primary.local, secondary.local, srcW, srcH, primary.paper.lowContrast);
+      if (blended === primary.local) return primary;
+      const gate = analyzeMlQuad(blended, srcW, srcH, prob);
+      if (gate.ok) return { ...primary, local: blended, gate };
+    } catch (_) {
+      // 보조 모델 후처리를 못해도 검증된 주 모델 결과는 유지한다.
+    }
+    return primary;
+  }
+
+  function jpegFromCanvas(canvas, quality) {
+    if (typeof canvas.convertToBlob === 'function') return canvas.convertToBlob({ type: 'image/jpeg', quality });
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('JPEG 변환 실패'));
+      }, 'image/jpeg', quality);
+    });
+  }
+
+  async function renderScan(cv, source, corners, mode, options, makeCanvas) {
+    const { maxOutputDim, jpegQuality, rawQuality, splitBook } = options;
+    let output = source;
+    if (cv) {
+      const pixels = source.getContext('2d').getImageData(0, 0, source.width, source.height);
+      const src = cv.matFromImageData(pixels);
+      let warped;
+      let enhanced;
+      try {
+        warped = warpFromMat(cv, src, corners, { maxOutputDim });
+        enhanced = enhanceMat(cv, warped, mode);
+        output = makeCanvas(enhanced.cols, enhanced.rows);
+        const data = new ImageData(new Uint8ClampedArray(enhanced.data), enhanced.cols, enhanced.rows);
+        output.getContext('2d').putImageData(data, 0, 0);
+      } finally {
+        src.delete();
+        if (warped) warped.delete();
+        if (enhanced) enhanced.delete();
+      }
+    } else if (Math.max(source.width, source.height) > maxOutputDim) {
+      const scale = maxOutputDim / Math.max(source.width, source.height);
+      output = makeCanvas(Math.round(source.width * scale), Math.round(source.height * scale));
+      output.getContext('2d').drawImage(source, 0, 0, output.width, output.height);
+    }
+    const encodePage = async (canvas) => ({
+      blob: await jpegFromCanvas(canvas, jpegQuality), width: canvas.width, height: canvas.height,
+    });
+    const sources = [output];
+    if (splitBook) {
+      const w = output.width;
+      const h = output.height;
+      const mid = Math.floor(w / 2);
+      const trim = Math.max(2, Math.round(w * 0.005));
+      const rightX = Math.max(0, Math.min(w - 100, mid + trim));
+      sources.splice(0, 1, ...[[0, Math.max(100, mid - trim)], [rightX, w - rightX]].map(([x, width]) => {
+        const page = makeCanvas(width, h);
+        page.getContext('2d').drawImage(output, x, 0, width, h, 0, 0, width, h);
+        return page;
+      }));
+    }
+    try {
+      const rawBlob = rawQuality ? await jpegFromCanvas(source, rawQuality) : null;
+      return { rawBlob, pages: await Promise.all(sources.map(encodePage)) };
+    } finally {
+      for (const canvas of new Set([output, ...sources])) {
+        if (canvas !== source) canvas.width = canvas.height = 0;
+      }
+    }
+  }
+
   // v5 ML 결과용 추적기 설정 (10~15Hz 검출 기준, 정지 후 약 0.5초 안에 잠금)
   const ML_TRACKER_OPTIONS = {
     stableThresholdRatio: 0.012,
@@ -1983,6 +2082,8 @@
     analyzeMlQuad,
     decodeDocAlignerHeatmap,
     combineMlQuads,
+    finishMlFrame,
+    renderScan,
     scoreQuadOnMat,
     scoreMlPaperOnMat,
     refineMlTopSheet,

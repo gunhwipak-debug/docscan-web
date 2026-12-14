@@ -55,7 +55,7 @@
     cameraReady: false,
     filterMode: 'document', // original | document | color | bw
     exportFormat: 'pdf',    // pdf | jpg
-    highQuality: true,      // 기본 ON: maxOutputDim 3600 + JPEG 0.94 (표준: 2000 + 0.86)
+    highQuality: false,
     ocrEnabled: false,
     continuous: true,
     autoCapture: true,
@@ -230,19 +230,6 @@
     } catch (_) {}
   }
 
-  function canvasToJpegBlob(canvas, quality) {
-    return new Promise((resolve, reject) => {
-      canvas.toBlob(
-        (blob) => {
-          if (blob) resolve(blob);
-          else reject(new Error('JPEG 변환 실패'));
-        },
-        'image/jpeg',
-        quality || 0.92
-      );
-    });
-  }
-
   function blobToCanvas(blob) {
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(blob);
@@ -303,53 +290,29 @@
     ];
   }
 
-  function splitCanvasSpread(canvas) {
-    const w = canvas.width;
-    const h = canvas.height;
-    const mid = Math.floor(w / 2);
-    const trim = Math.max(2, Math.round(w * 0.005));
+  const QUALITY = {
+    high: { maxOutputDim: 3600, jpegQuality: 0.94, rawQuality: 0.92 },
+    standard: { maxOutputDim: 3000, jpegQuality: 0.82, rawQuality: 0.80 },
+  };
 
-    const left = document.createElement('canvas');
-    left.width = Math.max(100, mid - trim);
-    left.height = h;
-    left.getContext('2d').drawImage(canvas, 0, 0, left.width, h, 0, 0, left.width, h);
-
-    const right = document.createElement('canvas');
-    const rx = Math.min(w - 100, mid + trim);
-    right.width = w - rx;
-    right.height = h;
-    right.getContext('2d').drawImage(canvas, rx, 0, right.width, h, 0, 0, right.width, h);
-
-    return [left, right];
+  function makeCanvas(w, h) {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    return canvas;
   }
 
-  async function processSingleCanvasToBlob(sourceCanvas, corners, filterMode) {
-    const maxOutputDim = state.highQuality ? 3600 : 2000;
-    const jpegQuality = state.highQuality ? 0.94 : 0.86;
-    let outCanvas = sourceCanvas;
-
-    if (state.cvReady && typeof cv !== 'undefined') {
-      const srcMat = cv.imread(sourceCanvas);
-      let warped = null;
-      let enhanced = null;
+  async function processScan(source, corners, mode, keepRaw, splitBook = false) {
+    const profile = state.highQuality ? QUALITY.high : QUALITY.standard;
+    const options = { ...profile, rawQuality: keepRaw ? profile.rawQuality : null, splitBook };
+    if (ml.ready && typeof createImageBitmap === 'function') {
       try {
-        const useCorners = corners && corners.length === 4 ? corners : defaultCornersForCanvas(sourceCanvas, 0);
-        warped = window.DocScanEngine.warpFromMat(cv, srcMat, useCorners, { maxOutputDim });
-        enhanced = window.DocScanEngine.enhanceMat(cv, warped, filterMode);
-
-        outCanvas = document.createElement('canvas');
-        outCanvas.width = enhanced.cols;
-        outCanvas.height = enhanced.rows;
-        cv.imshow(outCanvas, enhanced);
-      } finally {
-        srcMat.delete();
-        if (warped) warped.delete();
-        if (enhanced) enhanced.delete();
+        return await renderInWorker(source, corners, mode, options);
+      } catch (_) {
+        // OffscreenCanvas JPEG 등의 기능이 제한되면 로컬 렌더러를 사용한다.
       }
     }
-
-    const blob = await canvasToJpegBlob(outCanvas, jpegQuality);
-    return { blob, width: outCanvas.width, height: outCanvas.height, outCanvas };
+    return window.DocScanEngine.renderScan(state.cvReady ? cv : null, source, corners, mode, options, makeCanvas);
   }
 
   async function addScannedCanvas(sourceCanvas, corners, filterMode) {
@@ -357,34 +320,13 @@
       corners && corners.length === 4
         ? corners.map((p) => ({ x: p.x, y: p.y }))
         : defaultCornersForCanvas(sourceCanvas, 0);
-
-    // 영역 재수정을 위해 원본 프레임(JPEG 0.92)을 함께 보관
-    const rawBlob = await canvasToJpegBlob(sourceCanvas, 0.92);
-    const single = await processSingleCanvasToBlob(sourceCanvas, useCorners, filterMode);
-    const jpegQuality = state.highQuality ? 0.94 : 0.86;
-
-    const entries = [];
-    if (state.splitBook) {
-      const halves = splitCanvasSpread(single.outCanvas);
-      for (const hc of halves) {
-        const b = await canvasToJpegBlob(hc, jpegQuality);
-        entries.push({ blob: b, width: hc.width, height: hc.height, rawBlob, corners: useCorners });
-      }
-    } else {
-      entries.push({
-        blob: single.blob,
-        width: single.width,
-        height: single.height,
-        rawBlob,
-        corners: useCorners,
-      });
-    }
+    const { rawBlob, pages: entries } = await processScan(sourceCanvas, useCorners, filterMode, true, state.splitBook);
 
     let nextOrder = state.pages.reduce((m, p) => Math.max(m, typeof p.order === 'number' ? p.order : p.id), 0) + 1;
     for (const ent of entries) {
       const saved = await window.DocScanStore.addPage(ent.blob, {
-        rawBlob: ent.rawBlob,
-        corners: ent.corners,
+        rawBlob,
+        corners: useCorners,
         rotation: 0,
         width: ent.width,
         height: ent.height,
@@ -554,29 +496,21 @@
   }
 
   function setHintState(mode, text) {
-    hintBanner.textContent = text;
+    if (hintBanner.textContent !== text) hintBanner.textContent = text;
     hintBanner.classList.toggle('tracking', mode === 'tracking');
     hintBanner.classList.toggle('locked', mode === 'locked');
   }
 
-  // ===== v5 ML 코너 검출 (Web Worker) =====
-  const ML_INPUT = 224;
-  const mlCanvas = document.createElement('canvas');
-  mlCanvas.width = ML_INPUT;
-  mlCanvas.height = ML_INPUT;
-  const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true });
-  const refineCanvas = document.createElement('canvas');
-  refineCanvas.width = 256;
-  refineCanvas.height = 256;
-  const refineCtx = refineCanvas.getContext('2d', { willReadFrequently: true });
+  // ===== ML 코너 검출 워커 =====
   const ml = {
     worker: null,
     ready: false,
     refinerReady: false,
+    canTransferVideoFrame: typeof VideoFrame === 'function',
     failed: false,
     busy: false,
     reqId: 0,
-    pending: null, // { id, region, scale }
+    pending: null, // { id, region }
     sentAt: 0,
     timeouts: 0,
     lastMs: 0,
@@ -592,14 +526,14 @@
           : '준비됨';
     const isTracking = state.trackerState === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v8 ML`;
+      cvStatus.textContent = `${phaseLabel} · v9 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v8' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v9' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v8 기본`;
+      cvStatus.textContent = `${phaseLabel} · v9 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -672,6 +606,28 @@
     });
   }
 
+  const pendingRenders = new Map();
+
+  async function renderInWorker(source, corners, mode, options) {
+    const bitmap = await createImageBitmap(source);
+    return new Promise((resolve, reject) => {
+      const id = ++ml.reqId;
+      const timer = setTimeout(() => {
+        pendingRenders.delete(id);
+        reject(new Error('보정 워커 응답 시간 초과'));
+      }, 15000);
+      pendingRenders.set(id, { resolve, reject, timer });
+      try {
+        ml.worker.postMessage({ type: 'render', id, bitmap, corners, mode, options }, [bitmap]);
+      } catch (err) {
+        bitmap.close();
+        clearTimeout(timer);
+        pendingRenders.delete(id);
+        reject(err);
+      }
+    });
+  }
+
   function markMlFailed(reason) {
     if (ml.failed) return;
     ml.failed = true;
@@ -683,6 +639,11 @@
       try { ml.worker.terminate(); } catch (_) {}
     }
     ml.worker = null;
+    for (const pending of pendingRenders.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason || '워커 오류'));
+    }
+    pendingRenders.clear();
     window.__docscanMlError = reason || 'unknown';
     updateEngineStatus();
   }
@@ -693,7 +654,7 @@
       return;
     }
     try {
-      ml.worker = new Worker('./js/ml-worker.mjs', { type: 'module' });
+      ml.worker = new Worker('./js/scan-worker.js');
     } catch (err) {
       markMlFailed(err && err.message);
       return;
@@ -721,8 +682,21 @@
         if (state.cameraReady && state.trackerState === 'searching') {
           setHintState('searching', '문서를 비추면 잠금 후 자동으로 무음 촬영합니다');
         }
+      } else if (msg.type === 'rendered' || msg.type === 'render-error') {
+        const pending = pendingRenders.get(msg.id);
+        if (!pending) return;
+        pendingRenders.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.type === 'rendered') pending.resolve(msg.result);
+        else pending.reject(new Error(msg.message));
       } else if (msg.type === 'refiner') {
         ml.refinerReady = msg.ready;
+      } else if (msg.type === 'video-frame-error') {
+        ml.canTransferVideoFrame = false;
+        if (ml.pending?.id === msg.id) {
+          ml.busy = false;
+          ml.pending = null;
+        }
       } else if (msg.type === 'result') {
         if (!ml.pending || ml.pending.id !== msg.id) return;
         const pendingInfo = ml.pending;
@@ -730,11 +704,12 @@
         ml.busy = false;
         ml.timeouts = 0;
         ml.lastMs = msg.ms;
+        lastPostMs = msg.postMs;
         handleMlResult(msg, pendingInfo);
       } else if (msg.type === 'error') {
         clearTimeout(loadTimeout);
         if (!ml.ready) markMlFailed(msg.message);
-        else {
+        else if (ml.pending?.id === msg.id) {
           ml.busy = false;
           ml.pending = null;
         }
@@ -946,78 +921,16 @@
 
   const paperCanvas = document.createElement('canvas');
   const paperCtx = paperCanvas.getContext('2d', { willReadFrequently: true });
-  // 두 모델과 종이 판정에 같은 640px 프레임을 사용한다.
-  function scoreAndRefineMlOnStage(m, pendingInfo, local, prob, clippedCorners) {
-    const engine = window.DocScanEngine;
-    const { region, scale } = pendingInfo;
-    const scaledLocal = local.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-    const paper = engine.scoreMlPaperOnMat(cv, m, scaledLocal, prob, clippedCorners);
-    const accepted = paper.score >= engine.ML_PAPER_MIN || paper.lowContrast;
-    if (accepted && (paper.lowContrast || paper.score < 0.80)) {
-      const refined = engine.refineMlTopSheet(cv, m, scaledLocal);
-      const candidate = refined.map((p) => ({ x: p.x / scale, y: p.y / scale }));
-      if (engine.analyzeMlQuad(candidate, region.srcW, region.srcH, prob).ok) {
-        local = candidate;
-      }
-    }
-    return { ...paper, accepted, local };
-  }
-
-  function refineWithDocAligner(m, pendingInfo, heatmap, primary, prob) {
-    const engine = window.DocScanEngine;
-    const { region, scale } = pendingInfo;
-    const { srcW, srcH } = region;
-    const corners = engine.decodeDocAlignerHeatmap(cv, heatmap, m.cols, m.rows);
-    if (!corners) return null;
-    const local = corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
-    // 히트맵 네 개의 기준 통과는 문서 확률과 별개다.
-    const gate = engine.analyzeMlQuad(local, srcW, srcH, 1);
-    if (!gate.ok) return null;
-    const secondary = scoreAndRefineMlOnStage(m, pendingInfo, local, 1, gate.clippedCorners);
-    if (!secondary.accepted) return null;
-    const blended = engine.combineMlQuads(primary.local, secondary.local, srcW, srcH, primary.lowContrast);
-    if (blended === primary.local) return null;
-    const finalGate = engine.analyzeMlQuad(blended, srcW, srcH, prob);
-    return finalGate.ok ? { local: blended, gate: finalGate } : null;
-  }
-
   function handleMlResult(msg, pendingInfo) {
-    if (!state.cameraReady || editorModal.classList.contains('show')) return;
+    if (!state.cameraReady || state.capturing || editorModal.classList.contains('show')) return;
     const { region } = pendingInfo;
     recordDetectTick();
-    let fullCorners = null;
-    let gate = { ok: false, reason: 'shape', clippedCorners: 0 };
-    state.lastLowContrast = false;
-    if (msg.coords && msg.coords.length === 8) {
-      let local = [0, 1, 2, 3].map((i) => ({ x: msg.coords[i * 2] * region.srcW, y: msg.coords[i * 2 + 1] * region.srcH }));
-      gate = window.DocScanEngine.analyzeMlQuad(local, region.srcW, region.srcH, msg.prob);
-      if (gate.ok && state.cvReady && typeof cv !== 'undefined') {
-        const t0 = performance.now();
-        const m = cv.imread(paperCanvas);
-        try {
-          const paper = scoreAndRefineMlOnStage(m, pendingInfo, local, msg.prob, gate.clippedCorners);
-          state.lastPaperScore = paper.score;
-          state.lastLowContrast = Boolean(paper.lowContrast);
-          local = paper.local;
-          if (!paper.accepted) {
-            gate = { ok: false, reason: gate.clippedCorners ? 'clipped' : 'not_paper', clippedCorners: gate.clippedCorners };
-          } else if (msg.heatmap) {
-            try {
-              const refined = refineWithDocAligner(m, pendingInfo, msg.heatmap, paper, msg.prob);
-              if (refined) ({ local, gate } = refined);
-            } catch (_) {
-              // 보조 모델 후처리를 못해도 검증된 주 모델 결과는 유지한다.
-            }
-          }
-        } finally {
-          m.delete();
-          lastPostMs = performance.now() - t0;
-        }
-      }
-      if (gate.ok) fullCorners = local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY }));
-    }
-    state.lastMlProb = msg.prob;
+    const { gate, paper, local, prob } = msg;
+    state.lastPaperScore = paper?.score;
+    state.lastLowContrast = Boolean(paper?.lowContrast);
+    state.lastMlProb = prob;
     state.lastGateReason = gate.reason;
+    const fullCorners = local ? local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY })) : null;
     applyDetection(state.mlTracker, fullCorners, region, gate);
     updateDiagOverlay();
   }
@@ -1040,26 +953,29 @@
     const scale = Math.min(1, 640 / Math.max(region.srcW, region.srcH));
     const w = Math.max(1, Math.round(region.srcW * scale));
     const h = Math.max(1, Math.round(region.srcH * scale));
+    const id = ++ml.reqId;
+    ml.busy = true;
+    ml.sentAt = now;
+    ml.pending = { id, region: { ...region } };
+    const msg = { type: 'infer', id, w, h, frame: { srcW: region.srcW, srcH: region.srcH, scale } };
+    if (ml.canTransferVideoFrame) {
+      let videoFrame;
+      try {
+        videoFrame = new VideoFrame(video, { timestamp: Math.round(now * 1000) });
+        ml.worker.postMessage({ ...msg, videoFrame, region }, [videoFrame]);
+        return;
+      } catch (_) {
+        videoFrame?.close();
+        ml.canTransferVideoFrame = false;
+      }
+    }
     if (paperCanvas.width !== w || paperCanvas.height !== h) {
       paperCanvas.width = w;
       paperCanvas.height = h;
     }
     paperCtx.drawImage(video, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
-    mlCtx.drawImage(paperCanvas, 0, 0, w, h, 0, 0, ML_INPUT, ML_INPUT);
-    const pixels = mlCtx.getImageData(0, 0, ML_INPUT, ML_INPUT).data.buffer;
-    let refinePixels = null;
-    if (ml.refinerReady && state.cvReady) {
-      refineCtx.drawImage(paperCanvas, 0, 0, w, h, 0, 0, refineCanvas.width, refineCanvas.height);
-      refinePixels = refineCtx.getImageData(0, 0, refineCanvas.width, refineCanvas.height).data.buffer;
-    }
-    ml.reqId += 1;
-    ml.busy = true;
-    ml.sentAt = now;
-    ml.pending = { id: ml.reqId, region: { ...region }, scale };
-    ml.worker.postMessage(
-      { type: 'infer', id: ml.reqId, pixels, refinePixels },
-      refinePixels ? [pixels, refinePixels] : [pixels]
-    );
+    const pixels = paperCtx.getImageData(0, 0, w, h).data.buffer;
+    ml.worker.postMessage({ ...msg, pixels }, [pixels]);
   }
 
   function runClassicStep(region) {
@@ -1105,9 +1021,9 @@
   function startDetectionLoop() {
     if (detectTimer) clearInterval(detectTimer);
     startOverlayRenderLoop();
-    // ML은 1개씩만 보낸다(이전 결과가 와야 다음 프레임). 66ms 간격 = 최대 15fps.
+    // 검출은 한 번에 하나만 요청하고 미리보기 렌더링과 별도로 최대 10Hz로 실행한다.
     detectTimer = setInterval(() => {
-      if (!state.cameraReady || editorModal.classList.contains('show')) return;
+      if (!state.cameraReady || state.capturing || editorModal.classList.contains('show')) return;
       if (video.readyState < 2 || !video.videoWidth) return;
       const region = getVisibleVideoRegion();
       if (!region.srcW || !region.srcH) return;
@@ -1115,7 +1031,7 @@
         if (ml.ready) runMlStep(region);
         else if (state.cvReady && !state._classicTick) {
           // ML 모델을 받는 중이거나 실패했을 때만 고전 방식으로 폴백한다.
-          // 고전 방식은 무거우므로 약 130ms 간격 (두 번에 한 번 건너뜀)
+          // 고전 방식은 두 번에 한 번 실행한다.
           state._classicTick = true;
           runClassicStep(region);
         } else {
@@ -1124,7 +1040,7 @@
       } catch (_) {
         ml.busy = false;
       }
-    }, 66);
+    }, 100);
   }
 
   const burstProbeCanvas = document.createElement('canvas');
@@ -1139,21 +1055,18 @@
     for (let i = 0; i < count; i += 1) {
       if (i > 0) await new Promise((r) => setTimeout(r, gap));
       if (!video.videoWidth || !video.videoHeight) continue;
-      const c = document.createElement('canvas');
-      c.width = video.videoWidth;
-      c.height = video.videoHeight;
-      c.getContext('2d').drawImage(video, 0, 0);
-
+      const w = video.videoWidth;
+      const h = video.videoHeight;
       let score = 0;
       if (state.cvReady && typeof cv !== 'undefined') {
-        const sc = Math.min(1, 640 / Math.max(c.width, c.height));
-        const sw = Math.max(1, Math.round(c.width * sc));
-        const sh = Math.max(1, Math.round(c.height * sc));
+        const sc = Math.min(1, 640 / Math.max(w, h));
+        const sw = Math.max(1, Math.round(w * sc));
+        const sh = Math.max(1, Math.round(h * sc));
         if (burstProbeCanvas.width !== sw || burstProbeCanvas.height !== sh) {
           burstProbeCanvas.width = sw;
           burstProbeCanvas.height = sh;
         }
-        burstProbeCtx.drawImage(c, 0, 0, sw, sh);
+        burstProbeCtx.drawImage(video, 0, 0, sw, sh);
         const m = cv.imread(burstProbeCanvas);
         try {
           const scaledCorners = corners ? corners.map((p) => ({ x: p.x * sc, y: p.y * sc })) : null;
@@ -1163,15 +1076,13 @@
         }
       }
       if (!bestCanvas || score > bestScore) {
-        if (bestCanvas) {
-          bestCanvas.width = 0;
-          bestCanvas.height = 0;
+        if (!bestCanvas) bestCanvas = makeCanvas(w, h);
+        if (bestCanvas.width !== w || bestCanvas.height !== h) {
+          bestCanvas.width = w;
+          bestCanvas.height = h;
         }
-        bestCanvas = c;
+        bestCanvas.getContext('2d').drawImage(video, 0, 0);
         bestScore = score;
-      } else {
-        c.width = 0;
-        c.height = 0;
       }
     }
     return { canvas: bestCanvas, score: bestScore };
@@ -1195,12 +1106,22 @@
       triggerSilentFeedback();
 
       if (!corners && state.cvReady) {
-        const m = cv.imread(fullCanvas);
+        const scale = Math.min(1, 640 / Math.max(fullCanvas.width, fullCanvas.height));
+        const w = Math.max(1, Math.round(fullCanvas.width * scale));
+        const h = Math.max(1, Math.round(fullCanvas.height * scale));
+        burstProbeCanvas.width = w;
+        burstProbeCanvas.height = h;
+        burstProbeCtx.drawImage(fullCanvas, 0, 0, w, h);
+        const m = cv.imread(burstProbeCanvas);
         try {
-          corners = window.DocScanEngine.detectCornersFromMat(cv, m, {
+          const result = window.DocScanEngine.detectCornersFromMat(cv, m, {
             detectMaxDim: 640,
             jscanifyClass: window.jscanify,
-          }).corners;
+          });
+          corners = result.corners?.map((p) => ({
+            x: p.x * fullCanvas.width / w,
+            y: p.y * fullCanvas.height / h,
+          })) ?? null;
         } finally {
           m.delete();
         }
@@ -1642,7 +1563,7 @@
         return;
       }
 
-      const single = await processSingleCanvasToBlob(src, corners, mode);
+      const { pages: [single] } = await processScan(src, corners, mode, false);
       const updatedRecord = {
         ...page,
         blob: single.blob,
@@ -1746,20 +1667,13 @@
       cameraFallback.classList.add('show');
       return;
     }
-    const profiles = state.highQuality
-      ? [
-          { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
-          { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
-          { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } },
-          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
-          { facingMode: { ideal: 'environment' } },
-        ]
-      : [
-          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
-          { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-          { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
-          { facingMode: { ideal: 'environment' } },
-        ];
+    const profiles = [
+      { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
+      { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+      { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } },
+      { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+      { facingMode: { ideal: 'environment' } },
+    ];
     let lastErr = null;
     for (const videoConstraint of profiles) {
       try {
@@ -1888,22 +1802,11 @@
   });
 
   if (hqBtn) {
-    hqBtn.addEventListener('click', async () => {
+    hqBtn.addEventListener('click', () => {
       state.highQuality = !state.highQuality;
       hqBtn.classList.toggle('active', state.highQuality);
       hqBtn.textContent = state.highQuality ? '고화질' : '표준';
-      try {
-        const track = activeStream && activeStream.getVideoTracks && activeStream.getVideoTracks()[0];
-        if (track && track.applyConstraints) {
-          await track.applyConstraints(
-            state.highQuality
-              ? { width: { ideal: 4032 }, height: { ideal: 3024 } }
-              : { width: { ideal: 1920 }, height: { ideal: 1440 } }
-          );
-          updateResPill();
-        }
-      } catch (_) {}
-      showToast(state.highQuality ? '고화질 (4K 우선 · 최대 3600px)' : '표준 (저전력 FHD · 용량 절약)');
+      showToast(state.highQuality ? '고화질 (최대 3600px · JPEG 94%)' : '표준 (용량 절약)');
     });
   }
 
@@ -2009,6 +1912,7 @@
         width: p.width,
         height: p.height,
         size: p.blob ? p.blob.size : 0,
+        rawSize: p.rawBlob ? p.rawBlob.size : 0,
         hasRaw: Boolean(p.rawBlob),
         rotation: p.rotation || 0,
         mode: p.mode,
@@ -2026,6 +1930,8 @@
       mlFailed: ml.failed,
       mlLoadMs: ml.loadMs,
       mlLastMs: ml.lastMs,
+      mlPostMs: lastPostMs,
+      usesVideoFrame: ml.canTransferVideoFrame,
       mlLastProb: state.lastMlProb,
       lastClipped: state.lastClipped,
       lastPaperScore: state.lastPaperScore,
