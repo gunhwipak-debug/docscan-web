@@ -1840,6 +1840,166 @@
   }
 
   /**
+   * v10 시간 기준 추적기 (ML 검출용).
+   * 검출 주기(기기 속도)에 상관없이 같은 시간 안에 잠기도록 프레임 수 대신 ms로 판정한다.
+   * - 잠금: 최근 stableMs 동안의 검출이 모두 stableSpread 안에 모이면 잠금
+   * - 잠금 해제: stableMs 동안 lockBreak를 넘는 이동이 lockBreakMs 넘게 이어질 때만 해제 (깜빡임 방지)
+   * - 테두리는 잠금 중에도 문서를 따라간다 (손 떨림에 테두리가 종이에서 벗어나지 않게)
+   * now(ms)를 주지 않으면 호출 1회를 100ms로 본다 (Node 재생 시험용).
+   */
+  class TimedCornerTracker {
+    constructor(options) {
+      const opts = options || {};
+      this.stableMs = opts.stableMs ?? 350;
+      this.stableSpread = opts.stableSpread ?? 0.02;
+      this.lockBreak = opts.lockBreak ?? 0.04;
+      this.lockBreakMs = opts.lockBreakMs ?? 350;
+      this.missHoldMs = opts.missHoldMs ?? 700;
+      this.tauFast = opts.tauFast ?? 70;
+      this.tauSlow = opts.tauSlow ?? 260;
+      this.quietRatio = opts.quietRatio ?? 0.006;
+      this.hopRatio = opts.hopRatio ?? 0.03;
+      this.jumpThresholdRatio = opts.jumpThresholdRatio ?? 0.11;
+      this.jumpIouThreshold = opts.jumpIouThreshold ?? 0.72;
+      this.switchMs = opts.switchMs ?? 220;
+      this.stableFramesRequired = 5; // 진단 표시용 눈금
+      this._virtualT = 0;
+      this.reset();
+    }
+
+    reset() {
+      this.current = null;
+      this.history = [];
+      this.stableCount = 0;
+      this.seenCount = 0;
+      this.locked = false;
+      this.missSince = null;
+      this.breakSince = null;
+      this.pending = null;
+      this.hopSince = null;
+      this.lastT = null;
+    }
+
+    _shift(a, b) {
+      let m = 0;
+      for (let i = 0; i < 4; i += 1) m = Math.max(m, dist(a[i], b[i]));
+      return m;
+    }
+
+    _result(detected, ratio) {
+      this.stableCount = Math.round(ratio * this.stableFramesRequired);
+      return {
+        corners: this.current,
+        detected,
+        stableCount: this.stableCount,
+        isStable: this.locked,
+        isLocked: this.locked,
+        state: this.current ? (this.locked ? 'locked' : 'tracking') : 'searching',
+        stableRatio: ratio,
+      };
+    }
+
+    update(detectedCorners, frameW, frameH, now) {
+      const t = typeof now === 'number' ? now : (this._virtualT += 100);
+      if (!detectedCorners || detectedCorners.length !== 4) {
+        this.pending = null;
+        if (!this.current) return this._result(false, 0);
+        this.missSince ??= t;
+        const gone = t - this.missSince;
+        if (this.seenCount <= 1 || gone >= this.missHoldMs) {
+          this.reset();
+          return this._result(false, 0);
+        }
+        if (gone >= this.missHoldMs * 0.6) {
+          this.locked = false;
+          this.history = [];
+        }
+        return this._result(false, this.locked ? 1 : 0);
+      }
+
+      this.missSince = null;
+      this.seenCount += 1;
+      const diag = Math.max(1, Math.hypot(frameW, frameH));
+      const det = detectedCorners.map((p) => ({ x: p.x, y: p.y }));
+
+      if (!this.current) {
+        this.current = det;
+        this.history = [{ t, q: det }];
+        this.lastT = t;
+        return this._result(true, 0);
+      }
+
+      const dev = this._shift(this.current, det) / diag;
+      if (dev > this.jumpThresholdRatio || quadIoU(this.current, det) < this.jumpIouThreshold) {
+        // 전혀 다른 사각형: switchMs 동안 같은 자리에 계속 나올 때만 갈아탄다 (단발 오검출 차단)
+        if (this.pending && this._shift(this.pending.q, det) <= diag * 0.08) {
+          this.pending.q = det;
+          this.pending.n += 1;
+          if (this.pending.n >= 2 && t - this.pending.since >= this.switchMs) {
+            this.current = det;
+            this.history = [{ t, q: det }];
+            this.locked = false;
+            this.breakSince = null;
+            this.pending = null;
+            this.lastT = t;
+          }
+        } else {
+          this.pending = { q: det, since: t, n: 1 };
+        }
+        return this._result(true, this.locked ? 1 : 0);
+      }
+      this.pending = null;
+
+      const dt = Math.max(1, Math.min(400, t - (this.lastT ?? t - 100)));
+      this.lastT = t;
+      // 중간 크기 튐(겹친 종이에서 후보가 번갈아 나오는 경우)은 switchMs 동안 이어질 때만 빠르게 따라간다.
+      if (dev > this.hopRatio) this.hopSince ??= t;
+      else this.hopSince = null;
+      const calm = dev < this.quietRatio || (this.hopSince !== null && t - this.hopSince < this.switchMs);
+      const alpha = 1 - Math.exp(-dt / (calm ? this.tauSlow : this.tauFast));
+      for (let i = 0; i < 4; i += 1) {
+        this.current[i] = {
+          x: this.current[i].x + (det[i].x - this.current[i].x) * alpha,
+          y: this.current[i].y + (det[i].y - this.current[i].y) * alpha,
+        };
+      }
+
+      // 최신 검출에서 거꾸로 가며 stableSpread 안에 머문 시간을 잰다.
+      this.history.push({ t, q: det });
+      while (this.history.length > 40 || t - this.history[0].t > 1500) this.history.shift();
+      let stableSince = t;
+      let samples = 1;
+      for (let i = this.history.length - 2; i >= 0; i -= 1) {
+        if (this._shift(this.history[i].q, det) > diag * this.stableSpread) break;
+        stableSince = this.history[i].t;
+        samples += 1;
+      }
+      const ratio = samples >= 3 ? Math.min(1, (t - stableSince) / this.stableMs) : Math.min(0.6, (t - stableSince) / this.stableMs);
+
+      if (this.locked) {
+        // 테두리가 문서를 따라가므로 dev가 아니라 최근 stableMs 동안 움직인 거리로 해제를 판정한다.
+        let moved = 0;
+        for (let i = this.history.length - 2; i >= 0 && t - this.history[i].t <= this.stableMs; i -= 1) {
+          moved = Math.max(moved, this._shift(this.history[i].q, det));
+        }
+        if (moved > diag * this.lockBreak) {
+          this.breakSince ??= t;
+          if (t - this.breakSince >= this.lockBreakMs) {
+            this.locked = false;
+            this.breakSince = null;
+          }
+        } else {
+          this.breakSince = null;
+        }
+      } else if (ratio >= 1) {
+        this.locked = true;
+        this.breakSince = null;
+      }
+      return this._result(true, this.locked ? 1 : ratio);
+    }
+  }
+
+  /**
    * v5 ML 코너 검출 결과 검증 게이트.
    * corners: 입력 영역(w×h) 좌표의 [TL, TR, BR, BL], prob: P(문서 있음).
    * 반환: { ok, reason, clippedCorners } — reason: 'low_prob' | 'shape' | 'area' | 'clipped' | null
@@ -2097,5 +2257,6 @@
     applyUnsharpMask,
     enhanceMat,
     CornerTracker,
+    TimedCornerTracker,
   };
 });

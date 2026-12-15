@@ -72,13 +72,14 @@
       missLimit: 6,
       switchConfirmFrames: 3,
     }),
-    // v5 ML 결과 전용 추적기 (ML 출력은 떨림이 작아 더 빨리 잠근다)
-    mlTracker: new window.DocScanEngine.CornerTracker(window.DocScanEngine.ML_TRACKER_OPTIONS),
+    // v10 ML 결과 전용 추적기 (기기 속도와 상관없이 시간 기준으로 잠근다)
+    mlTracker: new window.DocScanEngine.TimedCornerTracker(),
     lastClipped: 0,
     lastMlProb: 0,
     targetCorners: null,
     displayCorners: null,
     trackerState: 'searching', // searching | tracking | locked
+    uiPhase: 'searching',      // 화면에 보이는 단계 (깜빡임 방지를 위해 trackerState보다 늦게 바뀐다)
     isLocked: false,
     stableRatio: 0,
     // 편집 모달 상태 (신규 촬영 확인 또는 기존 페이지 재수정 겸용)
@@ -496,9 +497,30 @@
   }
 
   function setHintState(mode, text) {
+    hintWant = null;
     if (hintBanner.textContent !== text) hintBanner.textContent = text;
     hintBanner.classList.toggle('tracking', mode === 'tracking');
     hintBanner.classList.toggle('locked', mode === 'locked');
+    const phase = mode === 'locked' || mode === 'tracking' ? mode : 'searching';
+    if (state.uiPhase !== phase) {
+      state.uiPhase = phase;
+      updateEngineStatus();
+    }
+  }
+
+  // 검출 결과로 바뀌는 문구는 같은 요청이 일정 시간 이어질 때만 바꾼다 (문구 깜빡임 방지).
+  // 잠금으로 올라갈 때는 바로, 다른 단계로 올라갈 때는 0.25초, 내려가거나 문구만 바뀔 때는 0.7초 기다린다.
+  const HINT_RANK = { searching: 0, tracking: 1, locked: 2 };
+  let hintWant = null;
+  function requestHint(mode, text, now) {
+    if (hintBanner.textContent === text && state.uiPhase === mode) {
+      hintWant = null;
+      return;
+    }
+    if (!hintWant || hintWant.text !== text || hintWant.mode !== mode) hintWant = { mode, text, since: now };
+    const up = HINT_RANK[mode] > HINT_RANK[state.uiPhase];
+    const wait = up ? (mode === 'locked' ? 0 : 250) : 700;
+    if (now - hintWant.since >= wait) setHintState(mode, text);
   }
 
   // ===== ML 코너 검출 워커 =====
@@ -519,21 +541,21 @@
 
   function updateEngineStatus() {
     const phaseLabel =
-      state.trackerState === 'locked'
+      state.uiPhase === 'locked'
         ? '잠금됨'
-        : state.trackerState === 'tracking'
+        : state.uiPhase === 'tracking'
           ? '추적 중'
           : '준비됨';
-    const isTracking = state.trackerState === 'tracking';
+    const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v9 ML`;
+      cvStatus.textContent = `${phaseLabel} · v10 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v9' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v10' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v9 기본`;
+      cvStatus.textContent = `${phaseLabel} · v10 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -752,7 +774,8 @@
   const pageCanvas = document.createElement('canvas');
   const pageCtx = pageCanvas.getContext('2d', { willReadFrequently: true });
   const PAGE_GRID = 16;
-  const PAGE_SAMPLE_OFFSETS = [0.25, 0.75];
+  // 칸마다 6×6점을 평균한다. 점이 적으면 손 떨림만으로 글자 줄이 칸 경계를 넘나들어 새 페이지로 오인한다.
+  const PAGE_SAMPLE_OFFSETS = [1, 3, 5, 7, 9, 11].map((n) => n / 12);
   const pageCosines = Array.from({ length: 8 }, (_, f) =>
     Array.from({ length: PAGE_GRID }, (_, x) => Math.cos(Math.PI * f * (x + 0.5) / PAGE_GRID))
   );
@@ -761,13 +784,14 @@
   let changedPageSince = null;
 
   function fingerprintPage(corners) {
-    const scale = 192 / Math.max(video.videoWidth, video.videoHeight);
+    const scale = 256 / Math.max(video.videoWidth, video.videoHeight);
     const w = Math.max(1, Math.round(video.videoWidth * scale));
     const h = Math.max(1, Math.round(video.videoHeight * scale));
     if (pageCanvas.width !== w || pageCanvas.height !== h) {
       pageCanvas.width = w;
       pageCanvas.height = h;
     }
+    pageCtx.imageSmoothingQuality = 'high';
     pageCtx.drawImage(video, 0, 0, w, h);
     const rgba = pageCtx.getImageData(0, 0, w, h).data;
     const [tl, tr, br, bl] = corners;
@@ -787,7 +811,7 @@
             sum += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
           }
         }
-        tones[y * PAGE_GRID + x] = sum / 4;
+        tones[y * PAGE_GRID + x] = sum / PAGE_SAMPLE_OFFSETS.length ** 2;
       }
     }
     const rows = tones.map((_, i) => {
@@ -837,30 +861,29 @@
   function applyDetection(tracker, fullCorners, region, info) {
     const now = performance.now();
     if (!state.capturing) updatePagePresence(fullCorners, info.reason, now);
-    const tracked = tracker.update(fullCorners, video.videoWidth, video.videoHeight);
+    const tracked = tracker.update(fullCorners, video.videoWidth, video.videoHeight, now);
     const clipped = fullCorners ? info.clippedCorners || 0 : 0;
     const isLocked = Boolean(tracked.isLocked && !clipped && info.reason !== 'clipped');
     // 한 번만 잡힌 사각형은 보여 주지 않는다 (엉뚱한 사각형 깜빡임 방지)
     const show = info.reason !== 'clipped' && tracked.corners && (isLocked || tracker.seenCount >= 2);
 
     const nextTrackerState = show ? (isLocked ? 'locked' : 'tracking') : 'searching';
-    const phaseChanged = state.trackerState !== nextTrackerState;
     state.targetCorners = show ? tracked.corners.map((p) => ({ x: p.x, y: p.y })) : null;
     state.isLocked = Boolean(show && isLocked);
     state.stableRatio = show ? tracked.stableRatio : 0;
     state.trackerState = nextTrackerState;
     state.lastClipped = clipped;
-    if (phaseChanged) updateEngineStatus();
 
     if (!isLocked || !fullCorners) changedPageSince = null;
     if (!show) {
       shutterBtn.classList.remove('ready');
       if (info.reason === 'clipped') {
-        setHintState('searching', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요');
+        requestHint('searching', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요', now);
       } else {
-        setHintState(
+        requestHint(
           'searching',
-          state.splitBook ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요' : '문서를 찾는 중 · 네 모서리가 보이게 비춰 주세요'
+          state.splitBook ? '책 양면 중앙을 노란 선에 맞춰 비춰 주세요' : '문서를 찾는 중 · 네 모서리가 보이게 비춰 주세요',
+          now
         );
       }
       return;
@@ -868,7 +891,7 @@
 
     shutterBtn.classList.add('ready');
     if (clipped > 0 || info.reason === 'clipped') {
-      setHintState('tracking', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요');
+      requestHint('tracking', '문서가 화면 밖으로 나갔어요 · 조금 멀리서 비춰 주세요', now);
       return;
     }
 
@@ -883,7 +906,7 @@
         }
       }
       if (changedPageSince === null || now - changedPageSince < 750) {
-        setHintState(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중');
+        requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
         return;
       }
     }
@@ -899,18 +922,20 @@
     }
 
     if (isLocked) {
-      setHintState(
+      requestHint(
         'locked',
         state.autoCapture
           ? isSharpEnough
             ? '잠금됨 · 자동 무음 촬영!'
             : '잠금됨 · 초점 맞추는 중...'
-          : '잠금됨 · 버튼을 눌러 무음 촬영'
+          : '잠금됨 · 버튼을 눌러 무음 촬영',
+        now
       );
     } else {
-      setHintState(
+      requestHint(
         'tracking',
-        state.autoCapture ? '테두리 맞추는 중 · 잠시 고정하면 잠금' : '문서 인식됨 · 버튼을 눌러 무음 촬영'
+        state.autoCapture ? '테두리 맞추는 중 · 잠시 고정하면 잠금' : '문서 인식됨 · 버튼을 눌러 무음 촬영',
+        now
       );
     }
 
@@ -1610,6 +1635,8 @@
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
+    state.uiPhase = 'searching';
+    hintWant = null;
     updateEngineStatus();
     capturedPage = null;
     missingPageSince = null;
@@ -1797,6 +1824,9 @@
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
+    state.uiPhase = 'searching';
+    hintWant = null;
+    updateEngineStatus();
     changedPageSince = null;
     showToast(state.autoCapture ? '자동 촬영 켜짐' : '수동 버튼 촬영');
   });
