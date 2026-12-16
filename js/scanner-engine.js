@@ -2225,6 +2225,158 @@
     }
   }
 
+  // v11 연속 자동 촬영용 페이지 지문·정지·전환 판정 (64×64 고역 통과 상관 + 8×8 블록 움직임)
+  const PAGE_SIG_SIZE = 64;
+  const PAGE_BLOCK_GRID = 8;
+
+  function boxBlurSeparable(src, size, radius) {
+    const tmp = new Float32Array(size * size);
+    const out = new Float32Array(size * size);
+    for (let y = 0; y < size; y += 1) {
+      const row = y * size;
+      for (let x = 0; x < size; x += 1) {
+        const x0 = x - radius < 0 ? 0 : x - radius;
+        const x1 = x + radius >= size ? size - 1 : x + radius;
+        let sum = 0;
+        for (let k = x0; k <= x1; k += 1) sum += src[row + k];
+        tmp[row + x] = sum / (x1 - x0 + 1);
+      }
+    }
+    for (let x = 0; x < size; x += 1) {
+      for (let y = 0; y < size; y += 1) {
+        const y0 = y - radius < 0 ? 0 : y - radius;
+        const y1 = y + radius >= size ? size - 1 : y + radius;
+        let sum = 0;
+        for (let k = y0; k <= y1; k += 1) sum += tmp[k * size + x];
+        out[y * size + x] = sum / (y1 - y0 + 1);
+      }
+    }
+    return out;
+  }
+
+  function buildPageSignature(lum, size, corners) {
+    const n = size || PAGE_SIG_SIZE;
+    const blurred = boxBlurSeparable(lum, n, 3);
+    const hp = new Float32Array(n * n);
+    for (let i = 0; i < hp.length; i += 1) hp[i] = lum[i] - blurred[i];
+
+    let normSq = 0;
+    for (let y = 2; y < n - 2; y += 1) {
+      const row = y * n;
+      for (let x = 2; x < n - 2; x += 1) {
+        const v = hp[row + x];
+        normSq += v * v;
+      }
+    }
+
+    const blocks = new Float32Array(PAGE_BLOCK_GRID * PAGE_BLOCK_GRID);
+    const step = n / PAGE_BLOCK_GRID;
+    const area = step * step;
+    for (let by = 0; by < PAGE_BLOCK_GRID; by += 1) {
+      for (let bx = 0; bx < PAGE_BLOCK_GRID; bx += 1) {
+        let sum = 0;
+        const y0 = by * step;
+        const x0 = bx * step;
+        for (let y = y0; y < y0 + step; y += 1) {
+          const row = y * n;
+          for (let x = x0; x < x0 + step; x += 1) sum += lum[row + x];
+        }
+        blocks[by * PAGE_BLOCK_GRID + bx] = sum / area;
+      }
+    }
+
+    return {
+      size: n,
+      corners: corners ? corners.map((p) => ({ x: p.x, y: p.y })) : null,
+      lum,
+      hp,
+      hpNorm: Math.sqrt(normSq),
+      blocks,
+    };
+  }
+
+  function isPageStill(previous, current) {
+    if (!previous || !current || !previous.blocks || !current.blocks) return false;
+    const len = current.blocks.length;
+    const diffs = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) diffs[i] = current.blocks[i] - previous.blocks[i];
+    const sorted = diffs.slice().sort();
+    const median = sorted[len >> 1];
+    let sumAbs = 0;
+    let bigBlocks = 0;
+    for (let i = 0; i < len; i += 1) {
+      const d = Math.abs(diffs[i] - median);
+      sumAbs += d;
+      if (d >= 10) bigBlocks += 1;
+    }
+    return sumAbs / len <= 3.5 && bigBlocks <= 5;
+  }
+
+  function isDifferentPage(previous, current, diagonal) {
+    if (!previous || !current) return true;
+    const n = current.size || PAGE_SIG_SIZE;
+    if (previous.corners && current.corners && diagonal > 0) {
+      let moveSum = 0;
+      for (let i = 0; i < 4; i += 1) moveSum += dist(current.corners[i], previous.corners[i]);
+      if (moveSum / 4 >= diagonal * 0.09) return true;
+    }
+
+    const hpA = previous.hp;
+    const hpB = current.hp;
+    const normA = previous.hpNorm;
+    let bestCorr = -1;
+    let bestDy = 0;
+    let bestDx = 0;
+
+    if (normA >= 90 && current.hpNorm >= 90) {
+      for (let dy = -2; dy <= 2; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          let dot = 0;
+          let normBSq = 0;
+          for (let y = 2; y < n - 2; y += 1) {
+            const rowA = y * n;
+            const rowB = (y + dy) * n + dx;
+            for (let x = 2; x < n - 2; x += 1) {
+              const a = hpA[rowA + x];
+              const b = hpB[rowB + x];
+              dot += a * b;
+              normBSq += b * b;
+            }
+          }
+          const corr = dot / (normA * Math.sqrt(normBSq) + 1e-6);
+          if (corr > bestCorr) {
+            bestCorr = corr;
+            bestDy = dy;
+            bestDx = dx;
+          }
+        }
+      }
+      return bestCorr < 0.23;
+    }
+
+    // 글자·선이 거의 없는 백지·단색 간지 대비: 한쪽만 인쇄물인 경우 또는 면 밝기 분포 변화 확인
+    if (Math.max(normA, current.hpNorm) >= 150 && Math.min(normA, current.hpNorm) < 90) return true;
+    const inner = (n - 4) * (n - 4);
+    const diffs = new Float32Array(inner);
+    let idx = 0;
+    for (let y = 2; y < n - 2; y += 1) {
+      const rowA = y * n;
+      const rowB = (y + bestDy) * n + bestDx;
+      for (let x = 2; x < n - 2; x += 1) {
+        diffs[idx] = current.lum[rowB + x] - previous.lum[rowA + x];
+        idx += 1;
+      }
+    }
+    const sorted = diffs.slice().sort();
+    const median = sorted[inner >> 1];
+    if (Math.abs(median) >= 32) return true;
+    let changed = 0;
+    for (let i = 0; i < inner; i += 1) {
+      if (Math.abs(diffs[i] - median) >= 16) changed += 1;
+    }
+    return changed / inner >= 0.18;
+  }
+
   // v5 ML 결과용 추적기 설정 (10~15Hz 검출 기준, 정지 후 약 0.5초 안에 잠금)
   const ML_TRACKER_OPTIONS = {
     stableThresholdRatio: 0.012,
@@ -2239,6 +2391,10 @@
   return {
     ML_TRACKER_OPTIONS,
     ML_PAPER_MIN,
+    PAGE_SIG_SIZE,
+    buildPageSignature,
+    isPageStill,
+    isDifferentPage,
     analyzeMlQuad,
     decodeDocAlignerHeatmap,
     combineMlQuads,

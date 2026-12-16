@@ -509,7 +509,8 @@
   }
 
   // 검출 결과로 바뀌는 문구는 같은 요청이 일정 시간 이어질 때만 바꾼다 (문구 깜빡임 방지).
-  // 잠금으로 올라갈 때는 바로, 다른 단계로 올라갈 때는 0.25초, 내려가거나 문구만 바뀔 때는 0.7초 기다린다.
+  // 잠금으로 올라갈 때는 바로, 다른 단계로 올라갈 때는 0.25초, 문서가 사라져 searching이 확정되면 0.15초,
+  // 그 밖의 하강·문구 변경은 0.55초 기다린다.
   const HINT_RANK = { searching: 0, tracking: 1, locked: 2 };
   let hintWant = null;
   function requestHint(mode, text, now) {
@@ -519,7 +520,9 @@
     }
     if (!hintWant || hintWant.text !== text || hintWant.mode !== mode) hintWant = { mode, text, since: now };
     const up = HINT_RANK[mode] > HINT_RANK[state.uiPhase];
-    const wait = up ? (mode === 'locked' ? 0 : 250) : 700;
+    const wait = up
+      ? (mode === 'locked' ? 0 : 250)
+      : (mode === 'searching' && state.trackerState === 'searching' ? 150 : 550);
     if (now - hintWant.since >= wait) setHintState(mode, text);
   }
 
@@ -548,14 +551,14 @@
           : '준비됨';
     const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v10 ML`;
+      cvStatus.textContent = `${phaseLabel} · v11 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v10' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v11' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v10 기본`;
+      cvStatus.textContent = `${phaseLabel} · v11 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -773,76 +776,72 @@
 
   const pageCanvas = document.createElement('canvas');
   const pageCtx = pageCanvas.getContext('2d', { willReadFrequently: true });
-  const PAGE_GRID = 16;
-  // 칸마다 6×6점을 평균한다. 점이 적으면 손 떨림만으로 글자 줄이 칸 경계를 넘나들어 새 페이지로 오인한다.
-  const PAGE_SAMPLE_OFFSETS = [1, 3, 5, 7, 9, 11].map((n) => n / 12);
-  const pageCosines = Array.from({ length: 8 }, (_, f) =>
-    Array.from({ length: PAGE_GRID }, (_, x) => Math.cos(Math.PI * f * (x + 0.5) / PAGE_GRID))
-  );
+  const PAGE_SIG_SIZE = window.DocScanEngine.PAGE_SIG_SIZE || 64;
   let capturedPage = null;
   let missingPageSince = null;
+  let prevPageSig = null;
+  let settleAnchorSig = null;
+  let pageSettledSince = null;
   let changedPageSince = null;
 
-  function fingerprintPage(corners) {
-    const scale = 256 / Math.max(video.videoWidth, video.videoHeight);
-    const w = Math.max(1, Math.round(video.videoWidth * scale));
-    const h = Math.max(1, Math.round(video.videoHeight * scale));
+  function resetPageWaitState(clearCaptured) {
+    if (clearCaptured) {
+      capturedPage = null;
+      missingPageSince = null;
+    }
+    prevPageSig = null;
+    settleAnchorSig = null;
+    pageSettledSince = null;
+    changedPageSince = null;
+  }
+
+  function fingerprintPage(source, corners) {
+    const srcW = source.videoWidth || source.width;
+    const srcH = source.videoHeight || source.height;
+    const scale = Math.min(1, 384 / Math.max(srcW, srcH));
+    const w = Math.max(1, Math.round(srcW * scale));
+    const h = Math.max(1, Math.round(srcH * scale));
     if (pageCanvas.width !== w || pageCanvas.height !== h) {
       pageCanvas.width = w;
       pageCanvas.height = h;
     }
     pageCtx.imageSmoothingQuality = 'high';
-    pageCtx.drawImage(video, 0, 0, w, h);
+    pageCtx.drawImage(source, 0, 0, w, h);
     const rgba = pageCtx.getImageData(0, 0, w, h).data;
     const [tl, tr, br, bl] = corners;
-    const tones = new Float32Array(PAGE_GRID ** 2);
-    for (let y = 0; y < PAGE_GRID; y += 1) {
-      for (let x = 0; x < PAGE_GRID; x += 1) {
-        let sum = 0;
-        for (const dy of PAGE_SAMPLE_OFFSETS) {
-          for (const dx of PAGE_SAMPLE_OFFSETS) {
-            const u = 0.07 + 0.86 * (x + dx) / PAGE_GRID;
-            const v = 0.07 + 0.86 * (y + dy) / PAGE_GRID;
-            const px = (tl.x * (1 - u) + tr.x * u) * (1 - v) + (bl.x * (1 - u) + br.x * u) * v;
-            const py = (tl.y * (1 - u) + tr.y * u) * (1 - v) + (bl.y * (1 - u) + br.y * u) * v;
-            const ix = Math.max(0, Math.min(w - 1, Math.round(px * scale)));
-            const iy = Math.max(0, Math.min(h - 1, Math.round(py * scale)));
-            const i = (iy * w + ix) * 4;
-            sum += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
-          }
-        }
-        tones[y * PAGE_GRID + x] = sum / PAGE_SAMPLE_OFFSETS.length ** 2;
+    const n = PAGE_SIG_SIZE;
+    const lum = new Float32Array(n * n);
+    const maxX = w - 1;
+    const maxY = h - 1;
+    for (let y = 0; y < n; y += 1) {
+      const v = 0.07 + (0.86 * y) / (n - 1);
+      const lx = tl.x * (1 - v) + bl.x * v;
+      const ly = tl.y * (1 - v) + bl.y * v;
+      const rx = tr.x * (1 - v) + br.x * v;
+      const ry = tr.y * (1 - v) + br.y * v;
+      const row = y * n;
+      for (let x = 0; x < n; x += 1) {
+        const u = 0.07 + (0.86 * x) / (n - 1);
+        const sx = Math.max(0, Math.min(maxX, (lx * (1 - u) + rx * u) * scale));
+        const sy = Math.max(0, Math.min(maxY, (ly * (1 - u) + ry * u) * scale));
+        const x0 = sx | 0;
+        const y0 = sy | 0;
+        const x1 = x0 < maxX ? x0 + 1 : maxX;
+        const y1 = y0 < maxY ? y0 + 1 : maxY;
+        const fx = sx - x0;
+        const fy = sy - y0;
+        const i00 = (y0 * w + x0) * 4;
+        const i10 = (y0 * w + x1) * 4;
+        const i01 = (y1 * w + x0) * 4;
+        const i11 = (y1 * w + x1) * 4;
+        const l00 = 0.299 * rgba[i00] + 0.587 * rgba[i00 + 1] + 0.114 * rgba[i00 + 2];
+        const l10 = 0.299 * rgba[i10] + 0.587 * rgba[i10 + 1] + 0.114 * rgba[i10 + 2];
+        const l01 = 0.299 * rgba[i01] + 0.587 * rgba[i01 + 1] + 0.114 * rgba[i01 + 2];
+        const l11 = 0.299 * rgba[i11] + 0.587 * rgba[i11 + 1] + 0.114 * rgba[i11 + 2];
+        lum[row + x] = (l00 * (1 - fx) + l10 * fx) * (1 - fy) + (l01 * (1 - fx) + l11 * fx) * fy;
       }
     }
-    const rows = tones.map((_, i) => {
-      const y = Math.floor(i / PAGE_GRID);
-      const f = i % PAGE_GRID;
-      return f < 8 ? pageCosines[f].reduce((sum, c, x) => sum + c * tones[y * PAGE_GRID + x], 0) : 0;
-    });
-    const coefficients = Array.from({ length: 63 }, (_, i) =>
-      pageCosines[Math.floor((i + 1) / 8)].reduce((sum, c, y) => sum + c * rows[y * PAGE_GRID + (i + 1) % 8], 0)
-    );
-    const median = coefficients.slice().sort((a, b) => a - b)[31];
-    return { corners, tones, hash: coefficients.map((value) => value > median) };
-  }
-
-  function isNewPage(previous, current, diagonal) {
-    const movement = current.corners.reduce((sum, p, i) =>
-      sum + Math.hypot(p.x - previous.corners[i].x, p.y - previous.corners[i].y), 0
-    ) / 4;
-    if (movement >= diagonal * 0.07) return true;
-
-    const distance = current.hash.reduce((sum, bit, i) => sum + Number(bit !== previous.hash[i]), 0);
-    if (distance < 14) return false;
-    // 조명 변화와 손처럼 한쪽에만 생긴 변화를 걸러낸다.
-    const differences = current.tones.map((value, i) => value - previous.tones[i]);
-    const lightShift = differences.slice().sort()[PAGE_GRID ** 2 / 2];
-    const changed = [0, 0, 0, 0];
-    differences.forEach((value, i) => {
-      const quadrant = (i % PAGE_GRID >= PAGE_GRID / 2 ? 1 : 0) + (i >= PAGE_GRID ** 2 / 2 ? 2 : 0);
-      if (Math.abs(value - lightShift) >= 18) changed[quadrant] += 1;
-    });
-    return changed.filter((count) => count >= 5).length >= 3;
+    return window.DocScanEngine.buildPageSignature(lum, n, corners);
   }
 
   function updatePagePresence(fullCorners, reason, now) {
@@ -851,7 +850,7 @@
       return;
     }
     missingPageSince ??= now;
-    if (now - missingPageSince >= 1200) capturedPage = null;
+    if (now - missingPageSince >= 1000) capturedPage = null;
   }
 
   /**
@@ -874,7 +873,7 @@
     state.trackerState = nextTrackerState;
     state.lastClipped = clipped;
 
-    if (!isLocked || !fullCorners) changedPageSince = null;
+    if (!isLocked || !fullCorners) resetPageWaitState(false);
     if (!show) {
       shutterBtn.classList.remove('ready');
       if (info.reason === 'clipped') {
@@ -896,17 +895,40 @@
     }
 
     let signature = null;
-    if (state.autoCapture && capturedPage) {
+    if (state.autoCapture) {
       if (isLocked && fullCorners && !state.capturing) {
-        signature = fingerprintPage(tracked.corners);
-        if (isNewPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH))) {
+        signature = fingerprintPage(video, tracked.corners);
+        const stillPrev = prevPageSig && window.DocScanEngine.isPageStill(prevPageSig, signature);
+        const stillAnchor = !settleAnchorSig || window.DocScanEngine.isPageStill(settleAnchorSig, signature);
+        if (stillPrev && stillAnchor) {
+          if (pageSettledSince === null) {
+            pageSettledSince = now;
+            settleAnchorSig = prevPageSig;
+          }
+        } else {
+          pageSettledSince = null;
+          settleAnchorSig = signature;
+          changedPageSince = null;
+        }
+        prevPageSig = signature;
+      }
+      if (capturedPage) {
+        if (
+          signature &&
+          pageSettledSince !== null &&
+          now - pageSettledSince >= 400 &&
+          window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH))
+        ) {
           changedPageSince ??= now;
         } else {
           changedPageSince = null;
         }
-      }
-      if (changedPageSince === null || now - changedPageSince < 750) {
-        requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
+        if (changedPageSince === null || now - changedPageSince < 200) {
+          requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
+          return;
+        }
+      } else if (isLocked && (pageSettledSince === null || now - pageSettledSince < 300)) {
+        requestHint('locked', '잠금됨 · 잠시 고정하면 자동 촬영', now);
         return;
       }
     }
@@ -922,6 +944,11 @@
     }
 
     if (isLocked) {
+      if (state.autoCapture && isSharpEnough && fullCorners && state.cvReady && !state.capturing) {
+        setHintState('locked', '잠금됨 · 자동 무음 촬영!');
+        captureFromVideo(signature || fingerprintPage(video, tracked.corners));
+        return;
+      }
       requestHint(
         'locked',
         state.autoCapture
@@ -937,10 +964,6 @@
         state.autoCapture ? '테두리 맞추는 중 · 잠시 고정하면 잠금' : '문서 인식됨 · 버튼을 눌러 무음 촬영',
         now
       );
-    }
-
-    if (state.autoCapture && isLocked && fullCorners && isSharpEnough && state.cvReady && !state.capturing) {
-      captureFromVideo(signature || fingerprintPage(tracked.corners));
     }
   }
 
@@ -1120,9 +1143,6 @@
     try {
       const tr = activeTracker();
       let corners = tr.current && state.targetCorners ? tr.current.map((p) => ({ x: p.x, y: p.y })) : null;
-      if (!signature && corners && !state.lastClipped) {
-        try { signature = fingerprintPage(corners); } catch (_) {}
-      }
 
       const picked = await captureSharpestFrame(corners, 4, 55);
       const fullCanvas = picked.canvas;
@@ -1152,6 +1172,11 @@
         }
       }
 
+      // 실제로 저장된 최고 선명 프레임에서 페이지 지문을 뽑아 다음 페이지와 비교한다.
+      if (corners && !state.lastClipped) {
+        try { signature = fingerprintPage(fullCanvas, corners); } catch (_) {}
+      }
+
       if (state.continuous) {
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
         fullCanvas.width = 0;
@@ -1162,7 +1187,10 @@
       if (signature) {
         capturedPage = signature;
         missingPageSince = null;
-        changedPageSince = null;
+        resetPageWaitState(false);
+        if (state.autoCapture && state.continuous && state.isLocked) {
+          setHintState('locked', '새 페이지를 기다리는 중');
+        }
       }
     } catch (err) {
       showToast(`촬영 오류: ${err.message}`);
@@ -1638,9 +1666,7 @@
     state.uiPhase = 'searching';
     hintWant = null;
     updateEngineStatus();
-    capturedPage = null;
-    missingPageSince = null;
-    changedPageSince = null;
+    resetPageWaitState(true);
     resetTrackers();
     if (activeStream) {
       activeStream.getTracks().forEach((t) => {
@@ -1824,10 +1850,12 @@
     state.displayCorners = null;
     state.isLocked = false;
     state.trackerState = 'searching';
-    state.uiPhase = 'searching';
-    hintWant = null;
+    resetPageWaitState(false);
+    setHintState(
+      'searching',
+      state.autoCapture ? '문서를 찾는 중 · 네 모서리가 보이게 비춰 주세요' : '문서를 비춘 뒤 버튼을 눌러 무음 촬영하세요'
+    );
     updateEngineStatus();
-    changedPageSince = null;
     showToast(state.autoCapture ? '자동 촬영 켜짐' : '수동 버튼 촬영');
   });
 
@@ -1861,6 +1889,7 @@
     state.pages = [];
     state.pendingShareFiles = null;
     readyShareBar.style.display = 'none';
+    resetPageWaitState(true);
     updateSaveUi(false);
     showToast('모두 비움');
   });
