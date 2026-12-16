@@ -2269,51 +2269,70 @@
       }
     }
 
-    const blocks = new Float32Array(PAGE_BLOCK_GRID * PAGE_BLOCK_GRID);
-    const step = n / PAGE_BLOCK_GRID;
-    const area = step * step;
-    for (let by = 0; by < PAGE_BLOCK_GRID; by += 1) {
-      for (let bx = 0; bx < PAGE_BLOCK_GRID; bx += 1) {
-        let sum = 0;
-        const y0 = by * step;
-        const x0 = bx * step;
-        for (let y = y0; y < y0 + step; y += 1) {
-          const row = y * n;
-          for (let x = x0; x < x0 + step; x += 1) sum += lum[row + x];
-        }
-        blocks[by * PAGE_BLOCK_GRID + bx] = sum / area;
-      }
-    }
-
     return {
       size: n,
       corners: corners ? corners.map((p) => ({ x: p.x, y: p.y })) : null,
       lum,
+      blurred,
       hp,
       hpNorm: Math.sqrt(normSq),
-      blocks,
     };
   }
 
-  function isPageStill(previous, current) {
-    if (!previous || !current || !previous.blocks || !current.blocks) return false;
-    const len = current.blocks.length;
-    const diffs = new Float32Array(len);
-    for (let i = 0; i < len; i += 1) diffs[i] = current.blocks[i] - previous.blocks[i];
-    const sorted = diffs.slice().sort();
-    const median = sorted[len >> 1];
-    let sumAbs = 0;
-    let bigBlocks = 0;
-    for (let i = 0; i < len; i += 1) {
-      const d = Math.abs(diffs[i] - median);
-      sumAbs += d;
-      if (d >= 10) bigBlocks += 1;
+  function measurePageMotion(previous, current) {
+    if (!previous || !current || !previous.blurred || !current.blurred) {
+      return { mean: Infinity, bigBlocks: PAGE_BLOCK_GRID * PAGE_BLOCK_GRID, still: false };
     }
-    return sumAbs / len <= 3.5 && bigBlocks <= 5;
+    const n = current.size || PAGE_SIG_SIZE;
+    const step = Math.max(4, Math.floor(n / PAGE_BLOCK_GRID));
+    const half = step >> 1;
+    const count = PAGE_BLOCK_GRID * PAGE_BLOCK_GRID;
+    const a = previous.blurred;
+    const b = current.blurred;
+    const diffs = new Float32Array(count);
+    let bestMean = Infinity;
+    let bestBig = count;
+
+    // ±1px(약 1.6%) 이동 보정으로 글자·표가 빽빽한 문서의 미세 손떨림은 정지로 인정하고 손·넘김 움직임만 걸러낸다.
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        let k = 0;
+        for (let by = 0; by < PAGE_BLOCK_GRID; by += 1) {
+          const y = by * step + half;
+          const rowA = y * n;
+          const rowB = (y + dy) * n + dx;
+          for (let bx = 0; bx < PAGE_BLOCK_GRID; bx += 1) {
+            const x = bx * step + half;
+            diffs[k] = b[rowB + x] - a[rowA + x];
+            k += 1;
+          }
+        }
+        const sorted = diffs.slice().sort();
+        const median = sorted[count >> 1];
+        let sumAbs = 0;
+        let bigBlocks = 0;
+        for (let i = 0; i < count; i += 1) {
+          const d = Math.abs(diffs[i] - median);
+          sumAbs += d;
+          if (d >= 9) bigBlocks += 1;
+        }
+        const mean = sumAbs / count;
+        if (mean < bestMean) {
+          bestMean = mean;
+          bestBig = bigBlocks;
+        }
+      }
+    }
+    return { mean: bestMean, bigBlocks: bestBig, still: bestMean <= 3.5 && bestBig <= 5 };
   }
 
-  function isDifferentPage(previous, current, diagonal) {
+  function isPageStill(previous, current) {
+    return measurePageMotion(previous, current).still;
+  }
+
+  function isDifferentPage(previous, current, diagonal, options) {
     if (!previous || !current) return true;
+    const afterFlip = Boolean(options && options.afterFlip);
     const n = current.size || PAGE_SIG_SIZE;
     if (previous.corners && current.corners && diagonal > 0) {
       let moveSum = 0;
@@ -2351,7 +2370,32 @@
           }
         }
       }
-      return bestCorr < 0.23;
+      if (bestCorr < 0.23) return true;
+      if (afterFlip) {
+        if (bestCorr < 0.35) return true;
+        // 물리적 페이지 넘김 뒤 같은 인쇄 양식·표 틀(높은 전역 상관)에서 기입 내용만 바뀐 경우를 감지한다.
+        let changed = 0;
+        const inner = (n - 6) * (n - 6);
+        for (let y = 3; y < n - 3; y += 1) {
+          const rowA = y * n;
+          for (let x = 3; x < n - 3; x += 1) {
+            const a = hpA[rowA + x];
+            const b0 = hpB[(y + bestDy) * n + (x + bestDx)];
+            if (Math.abs(a) < 12 && Math.abs(b0) < 12) continue;
+            let minD = 999;
+            for (let oy = -1; oy <= 1; oy += 1) {
+              const rowB = (y + bestDy + oy) * n + (x + bestDx);
+              for (let ox = -1; ox <= 1; ox += 1) {
+                const d = Math.abs(hpB[rowB + ox] - a);
+                if (d < minD) minD = d;
+              }
+            }
+            if (minD >= 24) changed += 1;
+          }
+        }
+        if (changed / inner >= 0.04) return true;
+      }
+      return false;
     }
 
     // 글자·선이 거의 없는 백지·단색 간지 대비: 한쪽만 인쇄물인 경우 또는 면 밝기 분포 변화 확인
@@ -2393,6 +2437,7 @@
     ML_PAPER_MIN,
     PAGE_SIG_SIZE,
     buildPageSignature,
+    measurePageMotion,
     isPageStill,
     isDifferentPage,
     analyzeMlQuad,

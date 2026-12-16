@@ -783,11 +783,13 @@
   let settleAnchorSig = null;
   let pageSettledSince = null;
   let changedPageSince = null;
+  let sawPageFlip = false;
 
   function resetPageWaitState(clearCaptured) {
     if (clearCaptured) {
       capturedPage = null;
       missingPageSince = null;
+      sawPageFlip = false;
     }
     prevPageSig = null;
     settleAnchorSig = null;
@@ -873,7 +875,10 @@
     state.trackerState = nextTrackerState;
     state.lastClipped = clipped;
 
-    if (!isLocked || !fullCorners) resetPageWaitState(false);
+    if (!isLocked || !fullCorners) {
+      if (capturedPage) sawPageFlip = true;
+      resetPageWaitState(false);
+    }
     if (!show) {
       shutterBtn.classList.remove('ready');
       if (info.reason === 'clipped') {
@@ -898,12 +903,20 @@
     if (state.autoCapture) {
       if (isLocked && fullCorners && !state.capturing) {
         signature = fingerprintPage(video, tracked.corners);
-        const stillPrev = prevPageSig && window.DocScanEngine.isPageStill(prevPageSig, signature);
-        const stillAnchor = !settleAnchorSig || window.DocScanEngine.isPageStill(settleAnchorSig, signature);
-        if (stillPrev && stillAnchor) {
+        const prevMotion = prevPageSig
+          ? window.DocScanEngine.measurePageMotion(prevPageSig, signature)
+          : { still: false, bigBlocks: 0 };
+        const anchorStill = !settleAnchorSig || window.DocScanEngine.isPageStill(settleAnchorSig, signature);
+        if (
+          capturedPage &&
+          (prevMotion.bigBlocks >= 10 || window.DocScanEngine.measurePageMotion(capturedPage, signature).bigBlocks >= 14)
+        ) {
+          sawPageFlip = true;
+        }
+        if (prevMotion.still && anchorStill) {
           if (pageSettledSince === null) {
             pageSettledSince = now;
-            settleAnchorSig = prevPageSig;
+            settleAnchorSig = signature;
           }
         } else {
           pageSettledSince = null;
@@ -916,8 +929,10 @@
         if (
           signature &&
           pageSettledSince !== null &&
-          now - pageSettledSince >= 400 &&
-          window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH))
+          now - pageSettledSince >= 450 &&
+          window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH), {
+            afterFlip: sawPageFlip,
+          })
         ) {
           changedPageSince ??= now;
         } else {
@@ -1187,6 +1202,7 @@
       if (signature) {
         capturedPage = signature;
         missingPageSince = null;
+        sawPageFlip = false;
         resetPageWaitState(false);
         if (state.autoCapture && state.continuous && state.isLocked) {
           setHintState('locked', '새 페이지를 기다리는 중');
