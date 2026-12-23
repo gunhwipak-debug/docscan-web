@@ -1,4 +1,4 @@
-const CACHE_NAME = 'docscan-standalone-v12.1';
+const CACHE_NAME = 'docscan-standalone-v12.2';
 const CORE_SHELL = [
   './',
   './index.html',
@@ -34,7 +34,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('docscan-standalone-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
