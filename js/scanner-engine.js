@@ -2142,7 +2142,29 @@
     return { local, gate, paper };
   }
 
+  // v12: 모델이 고른 사각형을 같은 화면의 종이 가장자리에 다시 맞춘다. 네 변 모두 근거가 있을 때만 바꾼다.
   function finishMlFrame(cv, mat, coords, prob, heatmap, frame) {
+    const result = blendMlFrame(cv, mat, coords, prob, heatmap, frame);
+    if (!result.local) return result;
+    const { srcW, srcH, scale } = frame;
+    try {
+      const inits = [result.local.map((p) => ({ x: p.x * scale, y: p.y * scale }))];
+      inits.push([0, 1, 2, 3].map((i) => ({ x: coords[i * 2] * mat.cols, y: coords[i * 2 + 1] * mat.rows })));
+      const aligned = heatmap && decodeDocAlignerHeatmap(cv, heatmap, mat.cols, mat.rows);
+      if (aligned) inits.push(aligned);
+      const snapped = snapQuadToEdges(cv, mat, inits);
+      if (trustSnap(snapped, inits[0], mat.cols, mat.rows)) {
+        const local = snapped.corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+        const gate = analyzeMlQuad(local, srcW, srcH, prob);
+        if (gate.ok) return { ...result, local, gate };
+      }
+    } catch (_) {
+      // 가장자리 맞춤에 실패해도 모델 결과로 계속한다.
+    }
+    return result;
+  }
+
+  function blendMlFrame(cv, mat, coords, prob, heatmap, frame) {
     const { srcW, srcH, scale } = frame;
     const local = coords?.length === 8
       ? [0, 1, 2, 3].map((i) => ({ x: coords[i * 2] * srcW, y: coords[i * 2 + 1] * srcH }))
@@ -2163,6 +2185,309 @@
       // 보조 모델 후처리를 못해도 검증된 주 모델 결과는 유지한다.
     }
     return primary;
+  }
+
+  // v12 종이 가장자리 맞춤: 모델 좌표는 화면의 0.3~수 % 어긋나므로, 실제 영상의 종이 경계 직선을 다시 찾는다.
+  // 각 변의 주변을 훑어 "안쪽은 종이 색, 바깥은 다른 색"인 계단 경계가 가장 길게 이어지는 직선을 고른다.
+  // 맞춘 결과를 받을지 정한다. 작은 이동은 받고, 크게 옮기는 것은 네 변의 근거가 아주 뚜렷할 때만 받는다.
+  // 겹친 서류처럼 근거가 비슷한 선이 여럿이면 화면마다 다른 선으로 튀어 잠금이 풀리기 때문이다.
+  const SNAP_NEAR = 0.012; // 화면 대각선 대비
+  const SNAP_SURE = 0.915;
+  // 모델 좌표가 크게(4% 넘게) 벗어난 경우는 조금 낮은 점수도 받는다(흰 책상 등).
+  const SNAP_FAR = 0.04;
+  const SNAP_FAR_SURE = 0.875;
+
+  function trustSnap(snapped, from, width, height) {
+    if (!snapped || !snapped.sides.every(Boolean)) return false;
+    const shift = Math.max(...snapped.corners.map((p, i) => dist(p, from[i]))) / Math.hypot(width, height);
+    return shift <= SNAP_NEAR || snapped.score >= SNAP_SURE || (shift > SNAP_FAR && snapped.score >= SNAP_FAR_SURE);
+  }
+
+  function edgePlane(cv, srcMat, maxDim) {
+    const scale = Math.min(1, maxDim / Math.max(srcMat.cols, srcMat.rows));
+    const w = Math.max(1, Math.round(srcMat.cols * scale));
+    const h = Math.max(1, Math.round(srcMat.rows * scale));
+    const small = new cv.Mat();
+    try {
+      if (scale < 1) cv.resize(srcMat, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+      else srcMat.copyTo(small);
+      cv.GaussianBlur(small, small, new cv.Size(3, 3), 0);
+      const ch = small.channels();
+      const d = small.data;
+      const lum = new Float32Array(w * h);
+      const cr = new Float32Array(w * h);
+      const cb = new Float32Array(w * h);
+      for (let i = 0, p = 0; i < w * h; i += 1, p += ch) {
+        const r = d[p];
+        const g = ch >= 3 ? d[p + 1] : r;
+        const b = ch >= 3 ? d[p + 2] : r;
+        lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        cr[i] = r - g;
+        cb[i] = b - g;
+      }
+      return { w, h, scale, lum, cr, cb };
+    } finally {
+      small.delete();
+    }
+  }
+
+  function paperReference(img, q) {
+    const list = [];
+    for (let gy = 0; gy < 24; gy += 1) {
+      const v = 0.1 + (0.8 * gy) / 23;
+      for (let gx = 0; gx < 24; gx += 1) {
+        const u = 0.1 + (0.8 * gx) / 23;
+        const x = Math.round((q[0].x * (1 - u) + q[1].x * u) * (1 - v) + (q[3].x * (1 - u) + q[2].x * u) * v);
+        const y = Math.round((q[0].y * (1 - u) + q[1].y * u) * (1 - v) + (q[3].y * (1 - u) + q[2].y * u) * v);
+        if (x >= 0 && y >= 0 && x < img.w && y < img.h) list.push(y * img.w + x);
+      }
+    }
+    if (!list.length) return null;
+    list.sort((a, b) => img.lum[a] - img.lum[b]);
+    const i = list[Math.floor(list.length * 0.7)];
+    return { lum: img.lum[i], cr: img.cr[i], cb: img.cb[i] };
+  }
+
+  // a→b 변을 바깥 법선 방향 ±R 안에서 다시 맞춘다. 반환 offset은 a, b 위치의 법선 이동량이다.
+  function fitSide(img, a, b, nx, ny, ref, R, sheetStep) {
+    const { w, h, lum, cr, cb } = img;
+    const N = 56;
+    const D = 2 * R + 1;
+    const hit = new Float32Array(N * D); // 부호: 안쪽이 밝으면 +, 어두우면 -
+    const sheet = new Uint8Array(N * D); // 바깥도 종이로 보이는 경계(겹친 종이의 위아래)
+    const L = new Float32Array(D + 58);
+    const U = new Float32Array(D + 58);
+    const V = new Float32Array(D + 58);
+    const inside = new Uint8Array(N * D); // 영상 밖 표본 표시
+    let usable = 0;
+    for (let k = 0; k < N; k += 1) {
+      const t = 0.04 + (0.92 * k) / (N - 1);
+      const px = a.x + (b.x - a.x) * t;
+      const py = a.y + (b.y - a.y) * t;
+      let seen = 0;
+      for (let j = 0; j < D + 58; j += 1) {
+        const off = j - R - 12;
+        const x = Math.round(px + nx * off);
+        const y = Math.round(py + ny * off);
+        if (x < 0 || y < 0 || x >= w || y >= h) {
+          L[j] = -1;
+          continue;
+        }
+        const i = y * w + x;
+        L[j] = lum[i];
+        U[j] = cr[i];
+        V[j] = cb[i];
+      }
+      const stepAt = (j) => {
+        const i0 = j - 3;
+        const i1 = j - 2;
+        const o0 = j + 2;
+        const o1 = j + 3;
+        if (L[i0] < 0 || L[o1] < 0) return null;
+        const dl = (L[i0] + L[i1] - L[o0] - L[o1]) / 2;
+        const du = (U[i0] + U[i1] - U[o0] - U[o1]) / 2;
+        const dv = (V[i0] + V[i1] - V[o0] - V[o1]) / 2;
+        return { mag: Math.sqrt(dl * dl + du * du + dv * dv), sign: dl >= 0 ? 1 : -1 };
+      };
+      const mags = new Float32Array(D + 2);
+      const signs = new Int8Array(D + 2);
+      for (let j = 11; j < D + 13; j += 1) {
+        const s = stepAt(j);
+        if (s) {
+          mags[j - 11] = s.mag;
+          signs[j - 11] = s.sign;
+        }
+      }
+      for (let o = 0; o < D; o += 1) {
+        const j = o + 12;
+        if (L[j] < 0) continue;
+        seen += 1;
+        inside[k * D + o] = 1;
+        const m = mags[o + 1];
+        if (m < 5 || m < mags[o] || m < mags[o + 2]) continue;
+        const inL = (L[j - 4] + L[j - 3] + L[j - 2]) / 3;
+        const inU = (U[j - 4] + U[j - 3] + U[j - 2]) / 3;
+        const inV = (V[j - 4] + V[j - 3] + V[j - 2]) / 3;
+        if (L[j - 4] < 0) continue;
+        if (inL < ref.lum * 0.5 || Math.abs(inU - ref.cr) > 30 || Math.abs(inV - ref.cb) > 30) continue;
+        // 안쪽이 조금 더 들어가도 종이여야 한다(표 선·글줄 제외).
+        if (L[j - 8] >= 0 && L[j - 8] < ref.lum * 0.45) continue;
+        // 조금 떨어진 안쪽과 바깥쪽 색이 같으면 가장자리가 아니라 인쇄된 선이다.
+        if (L[j - 8] >= 0 && L[j + 7] >= 0 && L[j + 8] >= 0) {
+          const fl = (L[j - 8] + L[j - 7] - L[j + 7] - L[j + 8]) / 2;
+          const fu = (U[j - 8] + U[j - 7] - U[j + 7] - U[j + 8]) / 2;
+          const fv = (V[j - 8] + V[j - 7] - V[j + 7] - V[j + 8]) / 2;
+          if (Math.sqrt(fl * fl + fu * fu + fv * fv) < Math.max(3, m * 0.25)) continue;
+        }
+        // 바깥에서 안쪽과 같은 밝기의 여백이 다시 나오면 종이 끝이 아니라 여백 안쪽의 인쇄 상자다.
+        if (L[j + 3] >= 0 && L[j + 3] < inL - 12) {
+          let run = 0;
+          let back = false;
+          for (let e = 5; e <= 44 && j + e < L.length && L[j + e] >= 0; e += 1) {
+            run = Math.abs(L[j + e] - inL) <= 6 && Math.abs(U[j + e] - inU) <= 8 && Math.abs(V[j + e] - inV) <= 8 ? run + 1 : 0;
+            if (run >= 3) {
+              back = true;
+              break;
+            }
+          }
+          if (back) continue;
+        }
+        hit[k * D + o] = signs[o + 1] * Math.min(m, 40);
+        let paperOut = 1;
+        for (let e = 2; e <= sheetStep; e += 1) {
+          const jj = j + e;
+          if (L[jj] < 0 || L[jj] < inL * 0.62 || Math.abs(U[jj] - ref.cr) > 26 || Math.abs(V[jj] - ref.cb) > 26) {
+            paperOut = 0;
+            break;
+          }
+        }
+        sheet[k * D + o] = paperOut;
+      }
+      if (seen) usable += 1;
+    }
+    if (usable < N * 0.5) return null;
+
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    const T = Math.min(2 * R, Math.round(len * 0.14));
+    const cands = [];
+    for (let d0 = -R; d0 <= R; d0 += 1) {
+      for (let d1 = Math.max(-R, d0 - T); d1 <= Math.min(R, d0 + T); d1 += 1) {
+        let pos = 0;
+        let neg = 0;
+        let sum = 0;
+        let sheets = 0;
+        let total = 0;
+        for (let k = 0; k < N; k += 1) {
+          const t = 0.04 + (0.92 * k) / (N - 1);
+          const o = Math.round(d0 + (d1 - d0) * t) + R;
+          if (!inside[k * D + o]) continue;
+          total += 1;
+          let v = hit[k * D + o];
+          let at = o;
+          if (!v && o > 0 && hit[k * D + o - 1]) v = hit[k * D + (at = o - 1)];
+          if (!v && o < D - 1 && hit[k * D + o + 1]) v = hit[k * D + (at = o + 1)];
+          if (!v) continue;
+          if (v > 0) pos += 1;
+          else neg += 1;
+          sum += Math.abs(v);
+          sheets += sheet[k * D + at];
+        }
+        const n = pos + neg;
+        if (total < N * 0.6 || n < total * 0.4) continue;
+        const support = (Math.max(pos, neg) + 0.4 * Math.min(pos, neg)) / total;
+        const contrast = sum / n;
+        const mid = (d0 + d1) / 2;
+        const score = support * support * (0.55 + 0.45 * Math.min(contrast, 24) / 24) - (0.2 * Math.abs(mid)) / R;
+        cands.push({ d0, d1, mid, support, contrast, sheet: sheets / n, score });
+      }
+    }
+    if (!cands.length) return null;
+    cands.sort((p, q2) => q2.score - p.score);
+    let best = cands[0];
+    if (sheetStep > 2) {
+      // 겹친 종이: 바깥이 여전히 종이인 뚜렷한 안쪽 경계가 있으면 그것이 맨 위 장의 가장자리다.
+      let inner = null;
+      for (const c of cands) {
+        if (c.mid > best.mid - 4 || c.support < 0.72 || c.contrast < 8 || c.sheet < 0.8) continue;
+        if (!inner || c.score > inner.score) inner = c;
+      }
+      if (inner && inner.score >= best.score * 0.6) best = inner;
+      // 모델이 짚은 자리에 이미 종이 위의 종이 경계가 있으면 바깥 장 가장자리로 벌어지지 않는다.
+      if (best.mid > 4) {
+        const near = cands.find((c) => Math.abs(c.mid) <= 6 && c.support >= 0.58 && c.sheet >= 0.9 && c.contrast >= 8);
+        if (near) best = near;
+      }
+    }
+    return best;
+  }
+
+  function snapOnce(img, q, R, sheetStep, ref) {
+    const center = q.reduce((s, p) => ({ x: s.x + p.x / 4, y: s.y + p.y / 4 }), { x: 0, y: 0 });
+    const lines = [];
+    const sides = [];
+    let score = 0;
+    for (let i = 0; i < 4; i += 1) {
+      const a = q[i];
+      const b = q[(i + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 40) return null;
+      let nx = (b.y - a.y) / len;
+      let ny = -(b.x - a.x) / len;
+      if (nx * (center.x - a.x) + ny * (center.y - a.y) > 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const fit = fitSide(img, a, b, nx, ny, ref, R, sheetStep);
+      const ok = fit && fit.support >= 0.5;
+      const d0 = ok ? fit.d0 : 0;
+      const d1 = ok ? fit.d1 : 0;
+      lines.push([{ x: a.x + nx * d0, y: a.y + ny * d0 }, { x: b.x + nx * d1, y: b.y + ny * d1 }]);
+      sides.push(Boolean(ok));
+      score += ok ? fit.support * (0.55 + 0.45 * Math.min(fit.contrast, 24) / 24) : 0;
+    }
+    const corners = [];
+    for (let i = 0; i < 4; i += 1) {
+      const [p1, p2] = lines[(i + 3) % 4];
+      const [p3, p4] = lines[i];
+      const den = (p1.x - p2.x) * (p3.y - p4.y) - (p1.y - p2.y) * (p3.x - p4.x);
+      if (Math.abs(den) < 1e-6) return null;
+      const t = ((p1.x - p3.x) * (p3.y - p4.y) - (p1.y - p3.y) * (p3.x - p4.x)) / den;
+      corners.push({ x: p1.x + t * (p2.x - p1.x), y: p1.y + t * (p2.y - p1.y) });
+    }
+    return { corners, sides, score: score / 4 };
+  }
+
+  function plausibleSnap(img, from, to) {
+    if (!to) return false;
+    const margin = Math.max(img.w, img.h) * 0.02;
+    if (to.some((p) => p.x < -margin || p.y < -margin || p.x > img.w + margin || p.y > img.h + margin)) return false;
+    const ratio = quadArea(to) / Math.max(1, quadArea(from));
+    return ratio > 0.6 && ratio < 1.6 && analyzeMlQuad(to, img.w + 2 * margin, img.h + 2 * margin, 1).reason !== 'shape';
+  }
+
+  /**
+   * 원본 영상에서 네 모서리를 종이 가장자리에 맞춘다.
+   * inits: 후보 사각형 목록(원본 좌표). 가장자리 근거가 가장 강한 결과를 고른다.
+   * 반환: { corners, sides(변별 맞춤 여부), score }. 근거가 없으면 첫 후보를 그대로 돌려준다.
+   */
+  function snapQuadToEdges(cv, srcMat, inits, options) {
+    const opts = options || {};
+    const list = (inits || []).filter((q) => q && q.length === 4);
+    if (!list.length) return null;
+    const coarse = edgePlane(cv, srcMat, opts.coarseDim || 640);
+    const R = Math.round(Math.max(coarse.w, coarse.h) * (opts.range || 0.07));
+    let best = null;
+    for (const init of list) {
+      let q = init.map((p) => ({ x: p.x * coarse.scale, y: p.y * coarse.scale }));
+      const ref = paperReference(coarse, q);
+      if (!ref) continue;
+      const first = snapOnce(coarse, q, R, 7, ref);
+      if (!first || !plausibleSnap(coarse, q, first.corners)) continue;
+      // 모서리가 크게 틀린 경우를 위해 좁은 범위로 한 번 더 맞춘다.
+      const again = snapOnce(coarse, first.corners, Math.round(R / 4), 7, ref);
+      const res = again && plausibleSnap(coarse, first.corners, again.corners) ? again : first;
+      const rank = res.score + (init === list[0] ? 0.1 : 0);
+      if (!best || rank > best.rank) best = { ...res, ref, rank };
+      // 첫 후보에서 네 변의 근거가 충분하면 나머지 후보는 계산하지 않는다(실시간 처리 시간).
+      if (init === list[0] && res.score >= (opts.enough || 0.85) && res.sides.every(Boolean)) break;
+    }
+    if (!best) return { corners: list[0].map((p) => ({ ...p })), sides: [false, false, false, false], score: 0 };
+    let corners = best.corners.map((p) => ({ x: p.x / coarse.scale, y: p.y / coarse.scale }));
+    const fineDim = opts.fineDim || 0;
+    if (fineDim > (opts.coarseDim || 640) && Math.max(srcMat.cols, srcMat.rows) > (opts.coarseDim || 640)) {
+      const fine = edgePlane(cv, srcMat, fineDim);
+      const q = corners.map((p) => ({ x: p.x * fine.scale, y: p.y * fine.scale }));
+      const ref = paperReference(fine, q);
+      const res = ref && snapOnce(fine, q, Math.round((fine.scale / coarse.scale) * 3), 2, ref);
+      if (res && plausibleSnap(fine, q, res.corners)) {
+        corners = res.corners.map((p) => ({ x: p.x / fine.scale, y: p.y / fine.scale }));
+      }
+    }
+    corners = corners.map((p) => ({
+      x: Math.max(0, Math.min(srcMat.cols - 1, p.x)),
+      y: Math.max(0, Math.min(srcMat.rows - 1, p.y)),
+    }));
+    return { corners, sides: best.sides, score: best.score };
   }
 
   function jpegFromCanvas(canvas, quality) {
@@ -2279,6 +2604,246 @@
     };
   }
 
+  // v12 페이지 내용 비교: 문서를 320×448로 펴서 글자·선·표시의 위치를 작은 칸마다 비교한다.
+  const INK_W = 480;
+  const INK_H = 672;
+  const INK_BLOCK = 32;
+  const PAGE_MIN_CHANGED = 6;
+  const LINE_RUN = 60;
+  const CORR = 0.65;
+
+  // 단위 사각형 (u,v) → 사각형 q(TL,TR,BR,BL) 원근 변환
+  function unitToQuad(q) {
+    const [p0, p1, p2, p3] = q;
+    const sx = p0.x - p1.x + p2.x - p3.x;
+    const sy = p0.y - p1.y + p2.y - p3.y;
+    const dx1 = p1.x - p2.x;
+    const dx2 = p3.x - p2.x;
+    const dy1 = p1.y - p2.y;
+    const dy2 = p3.y - p2.y;
+    const den = dx1 * dy2 - dx2 * dy1 || 1e-9;
+    const g = (sx * dy2 - dx2 * sy) / den;
+    const h = (dx1 * sy - sx * dy1) / den;
+    const a = p1.x - p0.x + g * p1.x;
+    const b = p3.x - p0.x + h * p3.x;
+    const d = p1.y - p0.y + g * p1.y;
+    const e = p3.y - p0.y + h * p3.y;
+    return (u, v) => {
+      const z = g * u + h * v + 1;
+      return { x: (a * u + b * v + p0.x) / z, y: (d * u + e * v + p0.y) / z };
+    };
+  }
+
+  function sampleLum(rgba, w, h, x, y) {
+    const sx = Math.max(0, Math.min(w - 1, x));
+    const sy = Math.max(0, Math.min(h - 1, y));
+    const x0 = sx | 0;
+    const y0 = sy | 0;
+    const x1 = x0 < w - 1 ? x0 + 1 : x0;
+    const y1 = y0 < h - 1 ? y0 + 1 : y0;
+    const fx = sx - x0;
+    const fy = sy - y0;
+    const at = (px, py) => {
+      const i = (py * w + px) * 4;
+      return 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+    };
+    return (at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) + (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy;
+  }
+
+  // 주변 평균보다 뚜렷하게 어두운 점(글자·선·표시). 그림자와 조명 변화는 평균과 함께 빠진다.
+  function buildInkMap(lum) {
+    const sum = new Float64Array((INK_W + 1) * (INK_H + 1));
+    for (let y = 0; y < INK_H; y += 1) {
+      let row = 0;
+      for (let x = 0; x < INK_W; x += 1) {
+        row += lum[y * INK_W + x];
+        sum[(y + 1) * (INK_W + 1) + x + 1] = sum[y * (INK_W + 1) + x + 1] + row;
+      }
+    }
+    const r = 12;
+    const ink = new Uint8Array(INK_W * INK_H);
+    const tone = new Int16Array(INK_W * INK_H); // 주변 평균 대비 밝기 (획 모양 비교용)
+    for (let y = 0; y < INK_H; y += 1) {
+      const y0 = Math.max(0, y - r);
+      const y1 = Math.min(INK_H, y + r + 1);
+      for (let x = 0; x < INK_W; x += 1) {
+        const x0 = Math.max(0, x - r);
+        const x1 = Math.min(INK_W, x + r + 1);
+        const mean = (sum[y1 * (INK_W + 1) + x1] - sum[y0 * (INK_W + 1) + x1]
+          - sum[y1 * (INK_W + 1) + x0] + sum[y0 * (INK_W + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+        const v = lum[y * INK_W + x];
+        tone[y * INK_W + x] = Math.round(v - mean);
+        if (v >= mean - Math.max(14, mean * 0.09)) continue;
+        // 획의 진한 가운데만 남긴다. 흐린 번짐까지 넣으면 글자가 뭉쳐 다른 숫자도 겹친다.
+        let low = v;
+        let high = v;
+        for (let yy = Math.max(0, y - 3); yy <= Math.min(INK_H - 1, y + 3); yy += 1) {
+          for (let xx = Math.max(0, x - 3); xx <= Math.min(INK_W - 1, x + 3); xx += 1) {
+            const n = lum[yy * INK_W + xx];
+            if (n < low) low = n;
+            if (n > high) high = n;
+          }
+        }
+        if (v <= low + (high - low) * 0.4) ink[y * INK_W + x] = 1;
+      }
+    }
+    // 긴 직선(표 틀)은 뺀다. 남겨 두면 숫자 몇 개만 다른 장이 같은 장처럼 보인다.
+    const line = new Uint8Array(INK_W * INK_H);
+    const markRuns = (count, length, index) => {
+      for (let i = 0; i < count; i += 1) {
+        let start = 0;
+        for (let j = 0; j <= length; j += 1) {
+          // 선이 1px 비껴 가도 이어진 것으로 본다.
+          if (j < length && (ink[index(i, j)] || (i > 0 && ink[index(i - 1, j)]) || (i < count - 1 && ink[index(i + 1, j)]))) continue;
+          if (j - start >= LINE_RUN) for (let k = start; k < j; k += 1) line[index(i, k)] = 1;
+          start = j + 1;
+        }
+      }
+    };
+    markRuns(INK_H, INK_W, (y, x) => y * INK_W + x);
+    markRuns(INK_W, INK_H, (x, y) => y * INK_W + x);
+    for (let i = 0; i < ink.length; i += 1) if (line[i]) ink[i] = 0;
+    const near = new Uint8Array(INK_W * INK_H);
+    for (let y = 1; y < INK_H - 1; y += 1) {
+      for (let x = 1; x < INK_W - 1; x += 1) {
+        if (!ink[y * INK_W + x]) continue;
+        for (let dy = -1; dy <= 1; dy += 1) near.fill(1, (y + dy) * INK_W + x - 1, (y + dy) * INK_W + x + 2);
+      }
+    }
+    // 획 위치의 1px 안팎 어긋남을 견디도록 밝기 모양은 3×3 평균으로 비교한다.
+    const soft = new Int16Array(INK_W * INK_H);
+    for (let y = 1; y < INK_H - 1; y += 1) {
+      for (let x = 1; x < INK_W - 1; x += 1) {
+        const i = y * INK_W + x;
+        soft[i] = Math.round((tone[i - INK_W - 1] + tone[i - INK_W] + tone[i - INK_W + 1] + tone[i - 1] + tone[i]
+          + tone[i + 1] + tone[i + INK_W - 1] + tone[i + INK_W] + tone[i + INK_W + 1]) / 9);
+      }
+    }
+    return { ink, near, tone: soft };
+  }
+
+  // 두 장의 잉크 지도를 칸마다 가장 잘 맞는 위치(±12px)에서 비교한다. 모서리 오차는 칸별 이동으로 흡수한다.
+  function comparePageInk(a, b) {
+    const R = 12;
+    let changed = 0;
+    let inked = 0;
+    for (let by = R; by + INK_BLOCK <= INK_H - R; by += INK_BLOCK) {
+      for (let bx = R; bx + INK_BLOCK <= INK_W - R; bx += INK_BLOCK) {
+        const mismatch = (dx, dy) => {
+          let miss = 0;
+          let total = 0;
+          for (let y = by; y < by + INK_BLOCK; y += 1) {
+            const rowA = y * INK_W;
+            const rowB = (y + dy) * INK_W + dx;
+            for (let x = bx; x < bx + INK_BLOCK; x += 1) {
+              if (a.ink[rowA + x]) {
+                total += 1;
+                if (!b.near[rowB + x]) miss += 1;
+              }
+              if (b.ink[rowB + x]) {
+                total += 1;
+                if (!a.near[rowA + x]) miss += 1;
+              }
+            }
+          }
+          return { total, miss, ratio: total ? miss / total : 0, dx, dy };
+        };
+        let best = mismatch(0, 0);
+        if (best.ratio > 0.04) {
+          for (let dy = -R; dy <= R; dy += 2) {
+            for (let dx = -R; dx <= R; dx += 2) {
+              const m = mismatch(dx, dy);
+              if (m.ratio < best.ratio) best = m;
+            }
+          }
+          const { dx: cx, dy: cy } = best;
+          for (let dy = Math.max(-R, cy - 1); dy <= Math.min(R, cy + 1); dy += 1) {
+            for (let dx = Math.max(-R, cx - 1); dx <= Math.min(R, cx + 1); dx += 1) {
+              const m = mismatch(dx, dy);
+              if (m.ratio < best.ratio) best = m;
+            }
+          }
+        }
+        if (best.total < 24) continue;
+        inked += 1;
+        // 작은 숫자는 획 위치가 거의 겹치므로 밝기 모양의 상관도 함께 본다.
+        const shape = (dx, dy) => {
+          let n = 0;
+          let sa = 0;
+          let sb = 0;
+          let saa = 0;
+          let sbb = 0;
+          let sab = 0;
+          for (let y = by; y < by + INK_BLOCK; y += 1) {
+            const rowA = y * INK_W;
+            const rowB = (y + dy) * INK_W + dx;
+            for (let x = bx; x < bx + INK_BLOCK; x += 1) {
+              if (!a.near[rowA + x] && !b.near[rowB + x]) continue;
+              const va = a.tone[rowA + x];
+              const vb = b.tone[rowB + x];
+              n += 1;
+              sa += va;
+              sb += vb;
+              saa += va * va;
+              sbb += vb * vb;
+              sab += va * vb;
+            }
+          }
+          const den = Math.sqrt((saa - (sa * sa) / n) * (sbb - (sb * sb) / n));
+          return den > 0 ? (sab - (sa * sb) / n) / den : 0;
+        };
+        let corr = -1;
+        for (let dy = Math.max(-R, best.dy - 1); dy <= Math.min(R, best.dy + 1); dy += 1) {
+          for (let dx = Math.max(-R, best.dx - 1); dx <= Math.min(R, best.dx + 1); dx += 1) {
+            corr = Math.max(corr, shape(dx, dy));
+          }
+        }
+        if (corr < CORR) changed += 1;
+      }
+    }
+    return { changed, inked };
+  }
+
+  // 화면 픽셀과 문서 네 모서리에서 페이지 지문을 만든다. 앱과 시험이 같은 함수를 쓴다.
+  function fingerprintPixels(rgba, w, h, corners) {
+    const [tl, tr, br, bl] = corners;
+    const n = PAGE_SIG_SIZE;
+    const lum = new Float32Array(n * n);
+    for (let y = 0; y < n; y += 1) {
+      const v = 0.07 + (0.86 * y) / (n - 1);
+      const lx = tl.x * (1 - v) + bl.x * v;
+      const ly = tl.y * (1 - v) + bl.y * v;
+      const rx = tr.x * (1 - v) + br.x * v;
+      const ry = tr.y * (1 - v) + br.y * v;
+      for (let x = 0; x < n; x += 1) {
+        const u = 0.07 + (0.86 * x) / (n - 1);
+        lum[y * n + x] = sampleLum(rgba, w, h, lx * (1 - u) + rx * u, ly * (1 - u) + ry * u);
+      }
+    }
+    const signature = buildPageSignature(lum, n, corners);
+    // 내용 비교용 지도는 비교할 때 처음 한 번만 만든다(매 화면 계산하지 않는다).
+    let ink = null;
+    Object.defineProperty(signature, 'ink', {
+      enumerable: true,
+      get() {
+        if (ink) return ink;
+        const map = unitToQuad(corners);
+        const fine = new Float32Array(INK_W * INK_H);
+        for (let y = 0; y < INK_H; y += 1) {
+          const v = 0.03 + (0.94 * y) / (INK_H - 1);
+          for (let x = 0; x < INK_W; x += 1) {
+            const p = map(0.03 + (0.94 * x) / (INK_W - 1), v);
+            fine[y * INK_W + x] = sampleLum(rgba, w, h, p.x, p.y);
+          }
+        }
+        ink = buildInkMap(fine);
+        rgba = null;
+        return ink;
+      },
+    });
+    return signature;
+  }
+
   function measurePageMotion(previous, current) {
     if (!previous || !current || !previous.blurred || !current.blurred) {
       return { mean: Infinity, bigBlocks: PAGE_BLOCK_GRID * PAGE_BLOCK_GRID, still: false };
@@ -2333,12 +2898,14 @@
   function isDifferentPage(previous, current, diagonal, options) {
     if (!previous || !current) return true;
     const afterFlip = Boolean(options && options.afterFlip);
-    const n = current.size || PAGE_SIG_SIZE;
-    if (previous.corners && current.corners && diagonal > 0) {
-      let moveSum = 0;
-      for (let i = 0; i < 4; i += 1) moveSum += dist(current.corners[i], previous.corners[i]);
-      if (moveSum / 4 >= diagonal * 0.09) return true;
+    // v12: 화면 속 위치·크기가 달라진 것만으로는 새 장으로 보지 않고 내용으로만 정한다.
+    if (previous.ink && current.ink) {
+      const { changed, inked } = comparePageInk(previous.ink, current.ink);
+      // 넘김이 없었으면 손가락·그림자 같은 부분 가림을 새 장으로 보지 않도록 더 많은 칸을 요구한다.
+      if (afterFlip) return changed >= Math.max(PAGE_MIN_CHANGED, Math.ceil(inked * 0.05));
+      return changed >= Math.max(PAGE_MIN_CHANGED * 2, Math.ceil(inked * 0.2));
     }
+    const n = current.size || PAGE_SIG_SIZE;
 
     const hpA = previous.hp;
     const hpB = current.hp;
@@ -2437,6 +3004,8 @@
     ML_PAPER_MIN,
     PAGE_SIG_SIZE,
     buildPageSignature,
+    fingerprintPixels,
+    comparePageInk,
     measurePageMotion,
     isPageStill,
     isDifferentPage,
@@ -2444,6 +3013,8 @@
     decodeDocAlignerHeatmap,
     combineMlQuads,
     finishMlFrame,
+    snapQuadToEdges,
+    trustSnap,
     renderScan,
     scoreQuadOnMat,
     scoreMlPaperOnMat,

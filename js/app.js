@@ -196,6 +196,7 @@
       del.addEventListener('click', async (ev) => {
         ev.stopPropagation();
         await removePageById(p.id);
+        retakeAllowed = true;
         showToast('삭제됨');
       });
       item.appendChild(del);
@@ -551,14 +552,14 @@
           : '준비됨';
     const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v11 ML`;
+      cvStatus.textContent = `${phaseLabel} · v12 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v11' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v12' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v11 기본`;
+      cvStatus.textContent = `${phaseLabel} · v12 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -776,31 +777,33 @@
 
   const pageCanvas = document.createElement('canvas');
   const pageCtx = pageCanvas.getContext('2d', { willReadFrequently: true });
-  const PAGE_SIG_SIZE = window.DocScanEngine.PAGE_SIG_SIZE || 64;
   let capturedPage = null;
-  let missingPageSince = null;
   let prevPageSig = null;
   let settleAnchorSig = null;
   let pageSettledSince = null;
-  let changedPageSince = null;
   let sawPageFlip = false;
+  // 장을 지운 뒤에는 종이를 한 번 치웠다가 놓으면 같은 장도 다시 자동 촬영한다.
+  let retakeAllowed = false;
+  let comparedAt = 0;
+  let comparedDifferent = false;
 
   function resetPageWaitState(clearCaptured) {
     if (clearCaptured) {
       capturedPage = null;
-      missingPageSince = null;
       sawPageFlip = false;
+      retakeAllowed = false;
     }
     prevPageSig = null;
+    comparedAt = 0;
+    comparedDifferent = false;
     settleAnchorSig = null;
     pageSettledSince = null;
-    changedPageSince = null;
   }
 
   function fingerprintPage(source, corners) {
     const srcW = source.videoWidth || source.width;
     const srcH = source.videoHeight || source.height;
-    const scale = Math.min(1, 384 / Math.max(srcW, srcH));
+    const scale = Math.min(1, 960 / Math.max(srcW, srcH));
     const w = Math.max(1, Math.round(srcW * scale));
     const h = Math.max(1, Math.round(srcH * scale));
     if (pageCanvas.width !== w || pageCanvas.height !== h) {
@@ -810,49 +813,10 @@
     pageCtx.imageSmoothingQuality = 'high';
     pageCtx.drawImage(source, 0, 0, w, h);
     const rgba = pageCtx.getImageData(0, 0, w, h).data;
-    const [tl, tr, br, bl] = corners;
-    const n = PAGE_SIG_SIZE;
-    const lum = new Float32Array(n * n);
-    const maxX = w - 1;
-    const maxY = h - 1;
-    for (let y = 0; y < n; y += 1) {
-      const v = 0.07 + (0.86 * y) / (n - 1);
-      const lx = tl.x * (1 - v) + bl.x * v;
-      const ly = tl.y * (1 - v) + bl.y * v;
-      const rx = tr.x * (1 - v) + br.x * v;
-      const ry = tr.y * (1 - v) + br.y * v;
-      const row = y * n;
-      for (let x = 0; x < n; x += 1) {
-        const u = 0.07 + (0.86 * x) / (n - 1);
-        const sx = Math.max(0, Math.min(maxX, (lx * (1 - u) + rx * u) * scale));
-        const sy = Math.max(0, Math.min(maxY, (ly * (1 - u) + ry * u) * scale));
-        const x0 = sx | 0;
-        const y0 = sy | 0;
-        const x1 = x0 < maxX ? x0 + 1 : maxX;
-        const y1 = y0 < maxY ? y0 + 1 : maxY;
-        const fx = sx - x0;
-        const fy = sy - y0;
-        const i00 = (y0 * w + x0) * 4;
-        const i10 = (y0 * w + x1) * 4;
-        const i01 = (y1 * w + x0) * 4;
-        const i11 = (y1 * w + x1) * 4;
-        const l00 = 0.299 * rgba[i00] + 0.587 * rgba[i00 + 1] + 0.114 * rgba[i00 + 2];
-        const l10 = 0.299 * rgba[i10] + 0.587 * rgba[i10 + 1] + 0.114 * rgba[i10 + 2];
-        const l01 = 0.299 * rgba[i01] + 0.587 * rgba[i01 + 1] + 0.114 * rgba[i01 + 2];
-        const l11 = 0.299 * rgba[i11] + 0.587 * rgba[i11 + 1] + 0.114 * rgba[i11 + 2];
-        lum[row + x] = (l00 * (1 - fx) + l10 * fx) * (1 - fy) + (l01 * (1 - fx) + l11 * fx) * fy;
-      }
-    }
-    return window.DocScanEngine.buildPageSignature(lum, n, corners);
-  }
-
-  function updatePagePresence(fullCorners, reason, now) {
-    if (fullCorners || reason === 'clipped' || !capturedPage) {
-      missingPageSince = null;
-      return;
-    }
-    missingPageSince ??= now;
-    if (now - missingPageSince >= 1000) capturedPage = null;
+    const local = corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+    const signature = window.DocScanEngine.fingerprintPixels(rgba, w, h, local);
+    signature.corners = corners;
+    return signature;
   }
 
   /**
@@ -861,7 +825,7 @@
    */
   function applyDetection(tracker, fullCorners, region, info) {
     const now = performance.now();
-    if (!state.capturing) updatePagePresence(fullCorners, info.reason, now);
+    if (retakeAllowed && !fullCorners && !state.capturing) resetPageWaitState(true);
     const tracked = tracker.update(fullCorners, video.videoWidth, video.videoHeight, now);
     const clipped = fullCorners ? info.clippedCorners || 0 : 0;
     const isLocked = Boolean(tracked.isLocked && !clipped && info.reason !== 'clipped');
@@ -921,24 +885,27 @@
         } else {
           pageSettledSince = null;
           settleAnchorSig = signature;
-          changedPageSince = null;
+          comparedAt = 0;
+          comparedDifferent = false;
         }
         prevPageSig = signature;
       }
       if (capturedPage) {
-        if (
-          signature &&
-          pageSettledSince !== null &&
-          now - pageSettledSince >= 450 &&
-          window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH), {
+        // 폰이나 종이를 옮긴 직후에는 추적 모서리가 늦게 따라온다. 그 좌표로 비교하면 같은 장이 달라 보인다.
+        const caughtUp = fullCorners && fullCorners.every(
+          (p, i) => Math.hypot(p.x - tracked.corners[i].x, p.y - tracked.corners[i].y) <= Math.hypot(region.srcW, region.srcH) * 0.015
+        );
+        const settled = signature && caughtUp && pageSettledSince !== null && now - pageSettledSince >= 450;
+        if (!caughtUp) comparedAt = 0;
+        // 내용 비교는 무거우므로 0.3초에 한 번만 한다.
+        if (settled && now - comparedAt >= 300) {
+          comparedAt = now;
+          comparedDifferent = window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH), {
             afterFlip: sawPageFlip,
-          })
-        ) {
-          changedPageSince ??= now;
-        } else {
-          changedPageSince = null;
+          });
         }
-        if (changedPageSince === null || now - changedPageSince < 200) {
+        // 0.45초 정지를 이미 확인했으므로 새 장이면 바로 찍는다. 더 기다리면 손떨림에 정지가 풀려 놓친다.
+        if (!(settled && comparedDifferent)) {
           requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
           return;
         }
@@ -1151,6 +1118,27 @@
     return { canvas: bestCanvas, score: bestScore };
   }
 
+  // 저장할 원본 해상도 사진에서 모서리를 종이 가장자리에 다시 맞춘다.
+  function snapCornersOnCanvas(canvas, corners) {
+    if (!state.cvReady || !corners || corners.length !== 4) return corners;
+    const scale = Math.min(1, 1600 / Math.max(canvas.width, canvas.height));
+    burstProbeCanvas.width = Math.max(1, Math.round(canvas.width * scale));
+    burstProbeCanvas.height = Math.max(1, Math.round(canvas.height * scale));
+    burstProbeCtx.drawImage(canvas, 0, 0, burstProbeCanvas.width, burstProbeCanvas.height);
+    let m = null;
+    try {
+      m = cv.imread(burstProbeCanvas);
+      const local = corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+      const snapped = window.DocScanEngine.snapQuadToEdges(cv, m, [local], { fineDim: 1600, range: 0.03 });
+      if (!window.DocScanEngine.trustSnap(snapped, local, m.cols, m.rows)) return corners;
+      return snapped.corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+    } catch (_) {
+      return corners;
+    } finally {
+      if (m) m.delete();
+    }
+  }
+
   async function captureFromVideo(signature = null) {
     if (!state.cameraReady || !video.videoWidth || state.capturing) return;
     state.capturing = true;
@@ -1191,6 +1179,11 @@
       if (corners && !state.lastClipped) {
         try { signature = fingerprintPage(fullCanvas, corners); } catch (_) {}
       }
+      // 저장한 장의 지도는 지금 만들어 원본 화면 복사본을 놓아 준다.
+      if (signature) void signature.ink;
+
+      // 페이지 지문은 실시간 비교와 같은 좌표로 뽑고, 저장하는 사진의 모서리만 다시 맞춘다.
+      corners = snapCornersOnCanvas(fullCanvas, corners);
 
       if (state.continuous) {
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
@@ -1201,7 +1194,6 @@
       }
       if (signature) {
         capturedPage = signature;
-        missingPageSince = null;
         sawPageFlip = false;
         resetPageWaitState(false);
         if (state.autoCapture && state.continuous && state.isLocked) {
@@ -1602,11 +1594,14 @@
     const id = state.editPageId;
     closeEditorModal();
     await removePageById(id);
+    retakeAllowed = true;
     showToast('삭제됨');
   });
 
   editorCancelBtn.addEventListener('click', () => {
     if (state.editBusy) return;
+    // 새 촬영 확인 창의 "다시 촬영"은 같은 장을 다시 찍게 한다.
+    if (state.editPageId === null) resetPageWaitState(true);
     closeEditorModal();
   });
 
@@ -1948,6 +1943,7 @@
               m.delete();
             }
           }
+          corners = snapCornersOnCanvas(c, corners);
           if (state.continuous || files.length > 1) {
             await addScannedCanvas(c, corners, state.filterMode);
           } else {
