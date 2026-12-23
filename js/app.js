@@ -552,14 +552,14 @@
           : '준비됨';
     const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · v12 ML`;
+      cvStatus.textContent = `${phaseLabel} · v12.1 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v12' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · v12.1' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · v12 기본`;
+      cvStatus.textContent = `${phaseLabel} · v12.1 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -785,7 +785,8 @@
   // 장을 지운 뒤에는 종이를 한 번 치웠다가 놓으면 같은 장도 다시 자동 촬영한다.
   let retakeAllowed = false;
   let comparedAt = 0;
-  let comparedDifferent = false;
+  // "새 장" 판정이 0.3초 간격으로 두 번 이어져야 찍는다. 옮기는 도중의 한 번 판정으로 중복 촬영하지 않는다.
+  let differentVotes = 0;
 
   function resetPageWaitState(clearCaptured) {
     if (clearCaptured) {
@@ -795,7 +796,7 @@
     }
     prevPageSig = null;
     comparedAt = 0;
-    comparedDifferent = false;
+    differentVotes = 0;
     settleAnchorSig = null;
     pageSettledSince = null;
   }
@@ -885,8 +886,6 @@
         } else {
           pageSettledSince = null;
           settleAnchorSig = signature;
-          comparedAt = 0;
-          comparedDifferent = false;
         }
         prevPageSig = signature;
       }
@@ -900,12 +899,13 @@
         // 내용 비교는 무거우므로 0.3초에 한 번만 한다.
         if (settled && now - comparedAt >= 300) {
           comparedAt = now;
-          comparedDifferent = window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH), {
+          const different = window.DocScanEngine.isDifferentPage(capturedPage, signature, Math.hypot(region.srcW, region.srcH), {
             afterFlip: sawPageFlip,
           });
+          differentVotes = different ? differentVotes + 1 : 0;
         }
         // 0.45초 정지를 이미 확인했으므로 새 장이면 바로 찍는다. 더 기다리면 손떨림에 정지가 풀려 놓친다.
-        if (!(settled && comparedDifferent)) {
+        if (!(settled && differentVotes >= 2)) {
           requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
           return;
         }
@@ -1118,27 +1118,6 @@
     return { canvas: bestCanvas, score: bestScore };
   }
 
-  // 저장할 원본 해상도 사진에서 모서리를 종이 가장자리에 다시 맞춘다.
-  function snapCornersOnCanvas(canvas, corners) {
-    if (!state.cvReady || !corners || corners.length !== 4) return corners;
-    const scale = Math.min(1, 1600 / Math.max(canvas.width, canvas.height));
-    burstProbeCanvas.width = Math.max(1, Math.round(canvas.width * scale));
-    burstProbeCanvas.height = Math.max(1, Math.round(canvas.height * scale));
-    burstProbeCtx.drawImage(canvas, 0, 0, burstProbeCanvas.width, burstProbeCanvas.height);
-    let m = null;
-    try {
-      m = cv.imread(burstProbeCanvas);
-      const local = corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-      const snapped = window.DocScanEngine.snapQuadToEdges(cv, m, [local], { fineDim: 1600, range: 0.03 });
-      if (!window.DocScanEngine.trustSnap(snapped, local, m.cols, m.rows)) return corners;
-      return snapped.corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));
-    } catch (_) {
-      return corners;
-    } finally {
-      if (m) m.delete();
-    }
-  }
-
   async function captureFromVideo(signature = null) {
     if (!state.cameraReady || !video.videoWidth || state.capturing) return;
     state.capturing = true;
@@ -1181,9 +1160,6 @@
       }
       // 저장한 장의 지도는 지금 만들어 원본 화면 복사본을 놓아 준다.
       if (signature) void signature.ink;
-
-      // 페이지 지문은 실시간 비교와 같은 좌표로 뽑고, 저장하는 사진의 모서리만 다시 맞춘다.
-      corners = snapCornersOnCanvas(fullCanvas, corners);
 
       if (state.continuous) {
         await addScannedCanvas(fullCanvas, corners, state.filterMode);
@@ -1943,7 +1919,6 @@
               m.delete();
             }
           }
-          corners = snapCornersOnCanvas(c, corners);
           if (state.continuous || files.length > 1) {
             await addScannedCanvas(c, corners, state.filterMode);
           } else {
